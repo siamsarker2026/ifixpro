@@ -447,8 +447,8 @@ export default function DiagnosticsReportPage() {
       const scored = tests.filter(t => t.result !== 'N/A')
       const score = scored.length ? Math.round((scored.filter(t => t.result === 'Pass').length / scored.length) * 100) : 0
       const qrText = [
-        'https://ifix.glpwms.com',
-        'iFix Pro Diagnostics Report',
+        'www.drfonesltd.com',
+        'DrFones Diagnostics Report',
         `IMEI: ${item.imei}`,
         serialNumber ? `Serial: ${serialNumber}` : null,
         `Model: ${item.model || '-'}`,
@@ -529,7 +529,7 @@ export default function DiagnosticsReportPage() {
       doc.text('* * *', cx, cy + 5.5, { align: 'center', baseline: 'middle' })
 
       doc.setFont('helvetica', 'normal'); doc.setFontSize(12); doc.setTextColor(0, 0, 0)
-      doc.text('Approved by iFix Pro', cx, cy + R + 8, { align: 'center' })
+      doc.text('Approved by DrFones', cx, cy + R + 8, { align: 'center' })
 
       // QR to the far right, for scanning the device summary
       doc.addImage(qrDataUrl, 'PNG', 159, boxY, 25.7, 25.7)
