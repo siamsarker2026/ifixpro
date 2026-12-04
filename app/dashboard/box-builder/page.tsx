@@ -29,6 +29,26 @@ interface BoxItem {
   lookupError?: string;
 }
 
+// Device details come from Stock Master (device_master in the Master
+// project), the same place Trace History and Faulty Pockets read.
+async function lookupDevices(imeis: string[]): Promise<Record<string, any>> {
+  if (imeis.length === 0) return {};
+  const res = await fetch('/api/device/batch', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ imeis }),
+  });
+  if (!res.ok) throw new Error('Stock Master lookup failed');
+  const json = await res.json();
+  return json.devices || {};
+}
+
+// "128", "128GB" and "128 gb" all show as "128GB"
+const gbLabel = (gb: unknown) => {
+  const t = String(gb ?? '').trim().replace(/\s*gb$/i, '');
+  return t && t !== 'N/A' ? `${t}GB` : 'N/A';
+};
+
 const AVAILABLE_GRADES = [
   'A++',
   'A/A+',
@@ -158,38 +178,31 @@ export default function BoxBuilderDashboard() {
         return;
       }
 
-      const enrichedItems: BoxItem[] = await Promise.all(
-        items.map(async (item: any) => {
-          try {
-            const { data: deviceData, error: devErr } = await supabase
-              .from('devices')
-              .select('model, gb, storage, color, spec, region')
-              .eq('imei', item.imei)
-              .maybeSingle();
+      // One lookup for the whole box instead of one per phone
+      let found: Record<string, any> = {};
+      let failed = false;
+      try { found = await lookupDevices(items.map((it: any) => it.imei)); } catch { failed = true; }
 
-            if (devErr || !deviceData) {
-              return { 
-                ...item, 
-                model: 'Unknown Model',
-                gb: item.gb || 'N/A',
-                color: item.color || 'N/A',
-                spec: item.spec || 'Standard',
-                lookupError: 'Not found in Main DB' 
-              };
-            }
-
-            return {
-              ...item,
-              model: deviceData.model || 'Unknown Model',
-              gb: item.gb || deviceData.gb || deviceData.storage || 'N/A',
-              color: item.color || deviceData.color || 'N/A',
-              spec: deviceData.spec || deviceData.region || 'Standard',
-            };
-          } catch {
-            return { ...item, lookupError: 'Lookup failed' };
-          }
-        })
-      );
+      const enrichedItems: BoxItem[] = items.map((item: any) => {
+        const d = found[item.imei];
+        if (!d) {
+          return {
+            ...item,
+            model: 'Unknown Model',
+            gb: item.gb || 'N/A',
+            color: item.color || 'N/A',
+            spec: 'Standard',
+            lookupError: failed ? 'Lookup failed' : 'Not found in Stock Master',
+          };
+        }
+        return {
+          ...item,
+          model: d.model || 'Unknown Model',
+          gb: item.gb || d.gb || 'N/A',
+          color: item.color || d.color || 'N/A',
+          spec: d.region_code || 'Standard',
+        };
+      });
 
       setBoxItems(enrichedItems);
     } catch (err: any) {
@@ -207,16 +220,16 @@ export default function BoxBuilderDashboard() {
     setScanMessage(null);
 
     try {
-      const { data: deviceRecord, error: devError } = await supabase
-        .from('devices')
-        .select('model, gb, storage, color, spec, region')
-        .eq('imei', imeiToScan)
-        .maybeSingle();
+      let deviceRecord: any = null;
+      let lookupFailed = false;
+      try { deviceRecord = (await lookupDevices([imeiToScan]))[imeiToScan] || null; } catch { lookupFailed = true; }
 
-      if (devError || !deviceRecord) {
+      if (!deviceRecord) {
         setScanMessage({
           type: 'error',
-          text: `❌ IMEI NOT FOUND IN MAIN DATABASE (${imeiToScan})`,
+          text: lookupFailed
+            ? `❌ Could not reach Stock Master. Try again. (${imeiToScan})`
+            : `❌ IMEI NOT FOUND IN STOCK MASTER (${imeiToScan})`,
         });
         setScanning(false);
         focusInput();
@@ -225,9 +238,9 @@ export default function BoxBuilderDashboard() {
 
       const { data: activeRepairs, error: repError } = await supabase
         .from('repair_request_items')
-        .select('repair_request_id, status')
+        .select('repair_request_id, current_status')
         .eq('imei', imeiToScan)
-        .in('status', ['pending', 'repairing', 'in_progress']);
+        .eq('current_status', 'Assigned'); // still with a technician
 
       if (!repError && activeRepairs && activeRepairs.length > 0) {
         setScanMessage({
@@ -241,21 +254,56 @@ export default function BoxBuilderDashboard() {
 
       const { data: { user } } = await supabase.auth.getUser();
 
-      await supabase.from('box_items').delete().eq('imei', imeiToScan);
+      // Already in a box? Take it out of that box first (moving it here)
+      let fromBox = '';
+      const { data: prevBox } = await supabase
+        .from('box_items')
+        .select('box_id, boxes(box_number)')
+        .eq('imei', imeiToScan)
+        .maybeSingle();
+      if (prevBox?.box_id === selectedBox.id) {
+        setScanMessage({ type: 'error', text: `IMEI ${imeiToScan} is already in this box.` });
+        setScanning(false);
+        focusInput();
+        return;
+      }
+      if (prevBox) {
+        const pb: any = Array.isArray(prevBox.boxes) ? prevBox.boxes[0] : prevBox.boxes;
+        fromBox = ` · moved from box ${pb?.box_number || ''}`.trimEnd();
+      }
+      const { error: delErr } = await supabase.from('box_items').delete().eq('imei', imeiToScan);
+      if (delErr) throw delErr;
 
       const { error: insertItemErr } = await supabase.from('box_items').insert({
         box_id: selectedBox.id,
         imei: imeiToScan,
-        gb: String(deviceRecord.gb || deviceRecord.storage || ''),
+        gb: String(deviceRecord.gb || ''),
         color: String(deviceRecord.color || ''),
         added_by: user?.id,
       });
 
       if (insertItemErr) throw insertItemErr;
 
+      // A boxed phone is no longer faulty stock: take it out of its faulty
+      // pocket, if it was in one (ignored if Faulty Pockets isn't set up).
+      let fromPocket = '';
+      try {
+        const { data: inPocket } = await supabase
+          .from('faulty_pocket_items')
+          .select('id, pocket_id, faulty_pockets(code, name)')
+          .eq('imei', imeiToScan)
+          .maybeSingle();
+        if (inPocket) {
+          await supabase.from('faulty_pocket_items').delete().eq('id', inPocket.id);
+          await supabase.from('faulty_pocket_events').insert({ imei: imeiToScan, action: 'removed', from_pocket: inPocket.pocket_id });
+          const fp: any = Array.isArray(inPocket.faulty_pockets) ? inPocket.faulty_pockets[0] : inPocket.faulty_pockets;
+          fromPocket = fp ? ` · taken out of faulty pocket ${fp.code} "${fp.name}"` : ' · taken out of its faulty pocket';
+        }
+      } catch {}
+
       setScanMessage({
         type: 'success',
-        text: `Successfully added IMEI ${imeiToScan} (${deviceRecord.model})`,
+        text: `Successfully added IMEI ${imeiToScan} (${deviceRecord.model})${fromBox}${fromPocket}`,
       });
 
       await loadBoxItems(selectedBox.id);
@@ -342,7 +390,7 @@ export default function BoxBuilderDashboard() {
     const groups: { [key: string]: { model: string; color: string; gb: string; spec: string; count: number } } = {};
 
     boxItems.forEach((item) => {
-      const key = `${item.model || 'Unknown'} - ${item.color || 'N/A'} - ${item.gb || 'N/A'}GB - ${item.spec || 'Standard'}`;
+      const key = `${item.model || 'Unknown'} - ${item.color || 'N/A'} - ${gbLabel(item.gb)} - ${item.spec || 'Standard'}`;
       if (!groups[key]) {
         groups[key] = {
           model: item.model || 'Unknown',
@@ -516,7 +564,7 @@ export default function BoxBuilderDashboard() {
                         <td className="p-3 text-gray-500 font-medium">{idx + 1}</td>
                         <td className="p-3 font-mono font-semibold text-gray-800">{item.imei}</td>
                         <td className="p-3 text-gray-700">{item.model || '—'}</td>
-                        <td className="p-3 text-gray-700">{item.gb ? `${item.gb}GB` : '—'}</td>
+                        <td className="p-3 text-gray-700">{item.gb ? gbLabel(item.gb) : '—'}</td>
                         <td className="p-3 text-gray-700">{item.color || '—'}</td>
                         <td className="p-3 text-gray-700">{item.spec || '—'}</td>
                         <td className="p-3">
@@ -660,7 +708,7 @@ export default function BoxBuilderDashboard() {
                     <td className="py-2">{idx + 1}</td>
                     <td className="py-2 font-semibold">{group.model}</td>
                     <td className="py-2">{group.color}</td>
-                    <td className="py-2">{group.gb}GB</td>
+                    <td className="py-2">{gbLabel(group.gb)}</td>
                     <td className="py-2">{group.spec}</td>
                     <td className="py-2 text-right font-bold">{group.count}</td>
                   </tr>

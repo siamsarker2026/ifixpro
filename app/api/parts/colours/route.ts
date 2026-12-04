@@ -26,20 +26,34 @@ async function load(): Promise<Record<string, string[]>> {
     { auth: { autoRefreshToken: false, persistSession: false } }
   )
   const counts = new Map<string, Map<string, number>>()
+  const add = (rawModel: unknown, rawColour: unknown, n: number) => {
+    const model = String(rawModel || '').trim().toLowerCase()
+    const colour = String(rawColour || '').trim()
+    if (!model || JUNK.has(colour.toLowerCase())) return
+    const m = counts.get(model) || new Map<string, number>()
+    const c = tidy(colour)
+    m.set(c, (m.get(c) || 0) + n)
+    counts.set(model, m)
+  }
+
+  // Fast path: grouped in the database (master-scaling.sql), ~100 rows
+  const grouped = await db.rpc('model_colours')
+  if (!grouped.error && Array.isArray(grouped.data)) {
+    for (const r of grouped.data as { model: string; color: string; devices: number }[]) add(r.model, r.color, Number(r.devices) || 0)
+    return finish(counts)
+  }
+
+  // Fallback until that SQL is run: read every device
   for (let from = 0; from < 200_000; from += 1000) {
     const { data, error } = await db.from('device_master').select('model,color').order('id').range(from, from + 999)
     if (error) throw new Error(error.message)
-    for (const r of data || []) {
-      const model = String(r.model || '').trim().toLowerCase()
-      const colour = String(r.color || '').trim()
-      if (!model || JUNK.has(colour.toLowerCase())) continue
-      const m = counts.get(model) || new Map<string, number>()
-      const c = tidy(colour)
-      m.set(c, (m.get(c) || 0) + 1)
-      counts.set(model, m)
-    }
+    for (const r of data || []) add(r.model, r.color, 1)
     if (!data || data.length < 1000) break
   }
+  return finish(counts)
+}
+
+function finish(counts: Map<string, Map<string, number>>) {
   const out: Record<string, string[]> = {}
   counts.forEach((m, model) => {
     out[model] = [...m].sort((a, b) => b[1] - a[1]).map(([c]) => c)
