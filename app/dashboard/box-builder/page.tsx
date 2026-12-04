@@ -4,6 +4,7 @@
 import React, { useState, useEffect, useRef } from 'react';
 import Link from 'next/link';
 import { supabase } from '@/lib/supabase'; // Fixed Supabase client import
+import { code128Svg } from '@/lib/code128';
 
 interface Box {
   id: string;
@@ -26,6 +27,7 @@ interface BoxItem {
   gb?: string | number;
   color?: string;
   spec?: string;
+  grade?: string;
   lookupError?: string;
 }
 
@@ -49,18 +51,13 @@ const gbLabel = (gb: unknown) => {
   return t && t !== 'N/A' ? `${t}GB` : 'N/A';
 };
 
-const AVAILABLE_GRADES = [
-  'A++',
-  'A/A+',
-  'A/B',
-  'Fair',
-  'B/C',
-  'Mix',
-  'Non graded',
-  'R',
-  'G',
-  'P',
-];
+// Box grade comes from the phones' grades in Stock Master: one grade if
+// every phone has it, otherwise "Mix".
+const boxGradeOf = (items: { grade?: string }[]) => {
+  const grades = Array.from(new Set(items.map(i => (i.grade || '').trim()).filter(Boolean)));
+  if (items.length === 0) return 'Mix';
+  return grades.length === 1 ? grades[0] : 'Mix';
+};
 
 export default function BoxBuilderDashboard() {
   const [activeTab, setActiveTab] = useState<'open' | 'history'>('open');
@@ -192,6 +189,7 @@ export default function BoxBuilderDashboard() {
             gb: item.gb || 'N/A',
             color: item.color || 'N/A',
             spec: 'Standard',
+            grade: '',
             lookupError: failed ? 'Lookup failed' : 'Not found in Stock Master',
           };
         }
@@ -201,10 +199,23 @@ export default function BoxBuilderDashboard() {
           gb: item.gb || d.gb || 'N/A',
           color: item.color || d.color || 'N/A',
           spec: d.region_code || 'Standard',
+          grade: d.grade || '',
         };
       });
 
       setBoxItems(enrichedItems);
+
+      // Keep the saved box grade in step with its phones (shown on box cards)
+      const derived = boxGradeOf(enrichedItems);
+      if (!failed) {
+        setSelectedBox(prev => {
+          if (prev && prev.id === boxId && prev.status === 'OPEN' && prev.grade !== derived) {
+            supabase.from('boxes').update({ grade: derived }).eq('id', boxId).then(() => fetchBoxes());
+            return { ...prev, grade: derived };
+          }
+          return prev;
+        });
+      }
     } catch (err: any) {
       console.error('Error loading box items:', err.message);
     }
@@ -339,24 +350,6 @@ export default function BoxBuilderDashboard() {
     }
   };
 
-  const handleGradeChange = async (newGrade: string) => {
-    if (!selectedBox || selectedBox.status === 'CLOSED') return;
-
-    try {
-      const { error } = await supabase
-        .from('boxes')
-        .update({ grade: newGrade })
-        .eq('id', selectedBox.id);
-
-      if (error) throw error;
-
-      setSelectedBox({ ...selectedBox, grade: newGrade });
-      await fetchBoxes();
-    } catch (err: any) {
-      alert('Failed to update grade: ' + err.message);
-    }
-  };
-
   const handleCloseBox = async () => {
     if (!selectedBox) return;
     if (!confirm('Are you sure you want to close this box? Once closed, it cannot accept new IMEIs.')) return;
@@ -382,21 +375,58 @@ export default function BoxBuilderDashboard() {
     }
   };
 
+  // Prints only the box sheet (barcode + device details) from a hidden
+  // iframe, so the dashboard and sidebar never reach the printer.
   const handlePrintBox = () => {
-    window.print();
+    if (!selectedBox) return;
+    const esc = (t: unknown) => String(t ?? '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]!));
+    const groups = getGroupedSummary();
+    const html = `<!doctype html><html><head><title>${esc(selectedBox.box_number)}</title><style>
+      @page { size: A4; margin: 12mm }
+      * { box-sizing: border-box } body { font-family: Arial, sans-serif; color: #000; margin: 0; font-size: 11px }
+      .head { display: flex; justify-content: space-between; align-items: flex-start; border-bottom: 2px solid #000; padding-bottom: 8px; margin-bottom: 12px }
+      h1 { font-size: 22px; margin: 0 0 4px } .meta { font-size: 12px; line-height: 1.6 }
+      .bc { text-align: center } .bc .bars { width: 75mm; height: 16mm } .bc .bars svg { width: 100%; height: 100% } .bc .code { font: bold 13px monospace; margin-top: 2px }
+      h2 { font-size: 13px; margin: 14px 0 6px; border-bottom: 1px solid #000; padding-bottom: 3px }
+      table { width: 100%; border-collapse: collapse } th, td { border: 1px solid #999; padding: 3px 5px; text-align: left } th { background: #eee }
+      td.n { text-align: right } tr { page-break-inside: avoid } .total { margin-top: 10px; font-size: 14px; font-weight: bold; text-align: right }
+    </style></head><body>
+      <div class="head"><div><h1>BOX LABEL</h1><div class="meta">
+        Grade: <b>${esc(boxItems.length ? boxGradeOf(boxItems) : selectedBox.grade)}</b><br>
+        Phones: <b>${boxItems.length}</b><br>
+        Status: ${esc(selectedBox.status)}<br>
+        Created: ${esc(new Date(selectedBox.created_at).toLocaleString('en-GB'))}</div></div>
+        <div class="bc"><div class="bars">${code128Svg(selectedBox.box_number)}</div><div class="code">${esc(selectedBox.box_number)}</div></div></div>
+      <h2>Summary</h2><table><thead><tr><th>#</th><th>Model</th><th>Color</th><th>GB</th><th>Spec/Region</th><th>Grade</th><th class="n">Qty</th></tr></thead><tbody>
+        ${groups.map((g, i) => `<tr><td>${i + 1}</td><td><b>${esc(g.model)}</b></td><td>${esc(g.color)}</td><td>${esc(gbLabel(g.gb))}</td><td>${esc(g.spec)}</td><td>${esc(g.grade)}</td><td class="n"><b>${g.count}</b></td></tr>`).join('')}
+      </tbody></table>
+      <div class="total">TOTAL PHONES: ${boxItems.length}</div>
+    </body></html>`;
+    const frame = document.createElement('iframe');
+    frame.style.cssText = 'position:fixed;right:0;bottom:0;width:0;height:0;border:0;visibility:hidden';
+    document.body.appendChild(frame);
+    const doc = frame.contentDocument;
+    if (!doc || !frame.contentWindow) { frame.remove(); return; }
+    doc.open(); doc.write(html); doc.close();
+    setTimeout(() => {
+      frame.contentWindow?.focus();
+      frame.contentWindow?.print();
+      setTimeout(() => frame.remove(), 1000);
+    }, 200);
   };
 
   const getGroupedSummary = () => {
-    const groups: { [key: string]: { model: string; color: string; gb: string; spec: string; count: number } } = {};
+    const groups: { [key: string]: { model: string; color: string; gb: string; spec: string; grade: string; count: number } } = {};
 
     boxItems.forEach((item) => {
-      const key = `${item.model || 'Unknown'} - ${item.color || 'N/A'} - ${gbLabel(item.gb)} - ${item.spec || 'Standard'}`;
+      const key = `${item.model || 'Unknown'} - ${item.color || 'N/A'} - ${gbLabel(item.gb)} - ${item.spec || 'Standard'} - ${item.grade || '—'}`;
       if (!groups[key]) {
         groups[key] = {
           model: item.model || 'Unknown',
           color: item.color || 'N/A',
           gb: String(item.gb || 'N/A'),
           spec: item.spec || 'Standard',
+          grade: item.grade || '—',
           count: 0,
         };
       }
@@ -442,60 +472,34 @@ export default function BoxBuilderDashboard() {
                 </div>
                 <p className="text-sm text-gray-500 mt-1">
                   Created: {new Date(selectedBox.created_at).toLocaleString()}
+                  <span className="mx-2 text-gray-300">|</span>
+                  Grade: <span className="font-semibold text-gray-800">{boxItems.length ? boxGradeOf(boxItems) : selectedBox.grade}</span>
+                  <span className="mx-2 text-gray-300">|</span>
+                  Phones: <span className="font-bold text-blue-600">{boxItems.length}</span>
                 </p>
               </div>
 
               <div className="flex items-center gap-3">
                 <button
                   onClick={() => setSelectedBox(null)}
-                  className="px-3 py-1.5 border border-gray-300 text-gray-700 rounded-lg text-sm font-medium hover:bg-gray-50"
+                  className="px-3 py-1.5 whitespace-nowrap border border-gray-300 text-gray-700 rounded-lg text-sm font-medium hover:bg-gray-50"
                 >
                   ← Back to Boxes
                 </button>
                 <button
                   onClick={handlePrintBox}
-                  className="px-3 py-1.5 bg-gray-800 text-white rounded-lg text-sm font-medium hover:bg-gray-900 flex items-center gap-1.5"
+                  className="px-3 py-1.5 whitespace-nowrap bg-gray-800 text-white rounded-lg text-sm font-medium hover:bg-gray-900 flex items-center gap-1.5"
                 >
                   🖨️ Print Box
                 </button>
                 {selectedBox.status === 'OPEN' && (
                   <button
                     onClick={handleCloseBox}
-                    className="px-3 py-1.5 bg-red-600 text-white rounded-lg text-sm font-medium hover:bg-red-700"
+                    className="px-3 py-1.5 whitespace-nowrap bg-red-600 text-white rounded-lg text-sm font-medium hover:bg-red-700"
                   >
                     Close Box
                   </button>
                 )}
-              </div>
-            </div>
-
-            <div className="grid grid-cols-1 md:grid-cols-3 gap-4 mb-6">
-              <div className="bg-gray-50 p-4 rounded-lg border">
-                <label className="block text-xs font-semibold text-gray-500 uppercase mb-1">
-                  Box Grade
-                </label>
-                {selectedBox.status === 'OPEN' ? (
-                  <select
-                    value={selectedBox.grade}
-                    onChange={(e) => handleGradeChange(e.target.value)}
-                    className="w-full bg-white border border-gray-300 rounded-md px-3 py-1.5 text-sm font-medium text-gray-800 focus:outline-none focus:ring-2 focus:ring-blue-500"
-                  >
-                    {AVAILABLE_GRADES.map((g) => (
-                      <option key={g} value={g}>
-                        {g}
-                      </option>
-                    ))}
-                  </select>
-                ) : (
-                  <span className="text-lg font-bold text-gray-800">{selectedBox.grade}</span>
-                )}
-              </div>
-
-              <div className="bg-gray-50 p-4 rounded-lg border">
-                <span className="block text-xs font-semibold text-gray-500 uppercase mb-1">
-                  Total Phones
-                </span>
-                <span className="text-2xl font-bold text-blue-600">{boxItems.length}</span>
               </div>
             </div>
 
@@ -547,6 +551,7 @@ export default function BoxBuilderDashboard() {
                     <th className="p-3">GB</th>
                     <th className="p-3">Color</th>
                     <th className="p-3">Spec</th>
+                    <th className="p-3">Grade</th>
                     <th className="p-3">Status</th>
                     {selectedBox.status === 'OPEN' && <th className="p-3 text-right">Action</th>}
                   </tr>
@@ -554,7 +559,7 @@ export default function BoxBuilderDashboard() {
                 <tbody className="divide-y divide-gray-200 text-sm">
                   {boxItems.length === 0 ? (
                     <tr>
-                      <td colSpan={8} className="text-center py-8 text-gray-400">
+                      <td colSpan={9} className="text-center py-8 text-gray-400">
                         No devices scanned into this box yet.
                       </td>
                     </tr>
@@ -567,6 +572,7 @@ export default function BoxBuilderDashboard() {
                         <td className="p-3 text-gray-700">{item.gb ? gbLabel(item.gb) : '—'}</td>
                         <td className="p-3 text-gray-700">{item.color || '—'}</td>
                         <td className="p-3 text-gray-700">{item.spec || '—'}</td>
+                        <td className="p-3 font-semibold text-gray-800">{item.grade || '—'}</td>
                         <td className="p-3">
                           {item.lookupError ? (
                             <span className="text-red-600 font-semibold text-xs">⚠️ {item.lookupError}</span>
@@ -681,52 +687,6 @@ export default function BoxBuilderDashboard() {
         )}
       </div>
 
-      {selectedBox && (
-        <div className="hidden print:block p-8 bg-white text-black">
-          <div className="text-center border-b-2 border-black pb-4 mb-6">
-            <h1 className="text-3xl font-bold tracking-wider">BOX LABEL</h1>
-            <h2 className="text-2xl font-mono mt-2">{selectedBox.box_number}</h2>
-            <div className="mt-2 text-lg font-semibold">Grade: {selectedBox.grade}</div>
-          </div>
-
-          <div className="mb-6">
-            <h3 className="text-lg font-bold border-b border-black pb-1 mb-3">Grouped Device Summary</h3>
-            <table className="w-full text-left border-collapse">
-              <thead>
-                <tr className="border-b border-black text-xs uppercase">
-                  <th className="py-2">#</th>
-                  <th className="py-2">Model</th>
-                  <th className="py-2">Color</th>
-                  <th className="py-2">GB</th>
-                  <th className="py-2">Spec/Region</th>
-                  <th className="py-2 text-right">Quantity</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-gray-300 text-sm">
-                {getGroupedSummary().map((group, idx) => (
-                  <tr key={idx}>
-                    <td className="py-2">{idx + 1}</td>
-                    <td className="py-2 font-semibold">{group.model}</td>
-                    <td className="py-2">{group.color}</td>
-                    <td className="py-2">{gbLabel(group.gb)}</td>
-                    <td className="py-2">{group.spec}</td>
-                    <td className="py-2 text-right font-bold">{group.count}</td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-
-          <div className="flex justify-between items-center border-t-2 border-black pt-4 font-bold text-xl">
-            <span>TOTAL PHONES:</span>
-            <span>{boxItems.length} PHONES</span>
-          </div>
-
-          <div className="mt-12 text-center text-xs text-gray-500">
-            Generated on {new Date().toLocaleString()} • Authorized Box Builder System
-          </div>
-        </div>
-      )}
     </div>
   );
 }
