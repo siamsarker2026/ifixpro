@@ -75,6 +75,7 @@ export default function DiagnosticsReportPage() {
   const [manufacturer, setManufacturer] = useState('Apple')
   const [aNumber, setANumber] = useState('')
   const [testerName, setTesterName] = useState('')
+  const [grade, setGrade] = useState('')
   const [reportDate, setReportDate] = useState(() => new Date().toISOString().split('T')[0])
 
   // Battery Information
@@ -159,7 +160,7 @@ export default function DiagnosticsReportPage() {
   function applyDrfone(d: any) {
     const v = (x: unknown) => (x === null || x === undefined ? '' : String(x))
     setSerialNumber(v(d.serial)); setVersion(v(d.version)); setCarrier(v(d.carrier))
-    setTesterName(v(d.tester_name)); setOsVersion(v(d.os) || 'iOS')
+    setTesterName(v(d.tester_name)); setGrade(v(d.grade)); setOsVersion(v(d.os) || 'iOS')
     setBatterySerial(v(d.battery_serial)); setDesignCapacity(v(d.design_capacity)); setCycleCount(v(d.cycle_count))
     setBatteryHealth(v(d.battery_health)); setCurrentCapacity(v(d.current_capacity))
     if (d.fmi) setFmip(v(d.fmi))
@@ -267,32 +268,25 @@ export default function DiagnosticsReportPage() {
       const doc = new jsPDF({ unit: 'mm', format: 'a4' })
       const W = doc.internal.pageSize.getWidth()
       const H = doc.internal.pageSize.getHeight()
-      const X = 10
-      const COL2 = 108                   // second label column
-      const VAL_OFFSET = 48              // label -> value gap
-      const BAND: [number, number, number] = [30, 192, 238]
-      const GREEN: [number, number, number] = [40, 167, 69]
+      // Positions (mm) measured from the agreed sample report (drfones-report.pdf)
+      const HX = 4.5                     // section headings
+      const LX = 5.4, VX = 55            // left label / value
+      const L2 = 105.5, V2 = 155         // right label / value
+      const ROW = 6.75                   // line spacing of label/value rows
+      const BAND: [number, number, number] = [36, 182, 233]
+      const GREEN: [number, number, number] = [67, 160, 71]
       const RED: [number, number, number] = [200, 35, 35]
-      const BOTTOM = 18
+      const BOTTOM = 14
+      const TOP = 40.7                   // first heading on pages after the first
       let y = 0
 
       const newPageIfNeeded = (needed: number) => {
-        if (y + needed > H - BOTTOM) { doc.addPage(); y = 16 }
+        if (y + needed > H - BOTTOM) { doc.addPage(); y = TOP }
       }
       const resultColor = (v: string) => (/^(pass|normal)$/i.test(v) ? GREEN : /^(fail|mismatch)$/i.test(v) ? RED : [110, 110, 110] as [number, number, number])
 
-      // ---- Header: title, coloured band with subtitle, logo on the right ----
-      doc.setFont('helvetica', 'bold')
-      doc.setFontSize(22)
-      doc.setTextColor(0, 0, 0)
-      doc.text('Device Diagnostics Report', X, 18)
-      doc.setFillColor(...BAND)
-      doc.rect(0, 23, 138, 10, 'F')
-      doc.rect(182, 23, W - 182, 10, 'F')
-      doc.setFont('helvetica', 'normal')
-      doc.setFontSize(10)
-      doc.setTextColor(255, 255, 255)
-      doc.text('This diagnostics report is generated and certified by Dr Fones!', X, 29.5)
+      // ---- Header (drawn on every page at the end): title, blue band with
+      // subtitle, logo in the gap of the band, its top level with the band.
       // Logo: one uploaded on this page wins; otherwise the permanent company
       // logo at public/report-logo.png (skipped if that file is missing).
       let logo = logoDataUrl
@@ -310,42 +304,53 @@ export default function DiagnosticsReportPage() {
           }
         } catch { /* no permanent logo */ }
       }
+      const BAND_Y = 21, BAND_H = 10.6
+      const GAP_L = 160.5, GAP_R = 189   // the band is split here for the logo
+      let logoBox: { x: number; y: number; w: number; h: number } | null = null
       if (logo) {
         try {
           const dims = await getImageDimensions(logo)
-          const { width, height } = fitWithin(dims.width, dims.height, 42, 26)
-          doc.addImage(logo, 160 - width / 2, 8 + (26 - height) / 2, width, height)
-        } catch { /* bad image: leave the space empty */ }
+          const { width, height } = fitWithin(dims.width, dims.height, GAP_R - GAP_L - 3, 13)
+          // centred in the gap, vertically centred on the blue band
+          logoBox = { x: (GAP_L + GAP_R) / 2 - width / 2, y: BAND_Y + (BAND_H - height) / 2, w: width, h: height }
+        } catch { logo = null /* bad image: leave the space empty */ }
       }
-      doc.setTextColor(0, 0, 0)
-      y = 44
-
-      const heading = (title: string, underline = false) => {
-        newPageIfNeeded(16)
-        doc.setFont('helvetica', 'bold')
-        doc.setFontSize(15)
+      const drawHeader = () => {
+        doc.setFont('helvetica', 'bold'); doc.setFontSize(25.5); doc.setTextColor(0, 0, 0)
+        doc.text('Device Diagnostics Report', 3.7, 16)
+        doc.setFillColor(...BAND)
+        doc.rect(0, BAND_Y, GAP_L, BAND_H, 'F')
+        doc.rect(GAP_R, BAND_Y, W - GAP_R, BAND_H, 'F')
+        doc.setFont('helvetica', 'normal'); doc.setFontSize(12); doc.setTextColor(255, 255, 255)
+        doc.text('This diagnostics report is generated and certified by Dr Fones!', 3.5, 28)
+        if (logo && logoBox) doc.addImage(logo, logoBox.x, logoBox.y, logoBox.w, logoBox.h)
         doc.setTextColor(0, 0, 0)
-        doc.text(title, X, y)
-        if (underline) {
-          doc.setDrawColor(0, 0, 0); doc.setLineWidth(0.4)
-          doc.line(X, y + 1.2, X + doc.getTextWidth(title), y + 1.2)
-        }
-        y += 8
       }
-      // Two label/value pairs per line; a missing pair leaves its half empty.
+      y = 45
+
+      // Heading with the blue underline, as in the sample
+      const heading = (title: string, extra = 20) => {
+        newPageIfNeeded(extra)
+        doc.setFont('helvetica', 'bold'); doc.setFontSize(19); doc.setTextColor(0, 0, 0)
+        doc.text(title, HX, y)
+        doc.setDrawColor(...BAND); doc.setLineWidth(0.8)
+        doc.line(HX, y + 2.4, HX + doc.getTextWidth(title) + 0.8, y + 2.4)
+        y += 6.6
+      }
+      // Label/value pairs, two per line; a missing pair leaves its half empty.
       const pairs = (rows: [string, string, string?, string?][]) => {
         rows.forEach(([l1, v1, l2, v2]) => {
-          newPageIfNeeded(7)
-          doc.setFontSize(10.5)
-          doc.setFont('helvetica', 'bold'); doc.text(`${l1} :`, X + 1, y)
-          doc.setFont('helvetica', 'normal'); doc.text(doc.splitTextToSize(v1 || 'N/A', COL2 - X - VAL_OFFSET - 2)[0], X + VAL_OFFSET, y)
+          newPageIfNeeded(ROW)
+          doc.setFontSize(12); doc.setTextColor(0, 0, 0)
+          doc.setFont('helvetica', 'bold'); doc.text(`${l1} :`, LX, y)
+          doc.setFont('helvetica', 'normal'); doc.text(doc.splitTextToSize(v1 || 'N/A', L2 - VX - 1)[0], VX, y)
           if (l2) {
-            doc.setFont('helvetica', 'bold'); doc.text(`${l2} :`, COL2, y)
-            doc.setFont('helvetica', 'normal'); doc.text(doc.splitTextToSize(v2 || 'N/A', W - COL2 - VAL_OFFSET - X)[0], COL2 + VAL_OFFSET - 6, y)
+            doc.setFont('helvetica', 'bold'); doc.text(`${l2} :`, L2, y)
+            doc.setFont('helvetica', 'normal'); doc.text(doc.splitTextToSize(v2 || 'N/A', W - V2 - 3)[0], V2, y)
           }
-          y += 6.5
+          y += ROW
         })
-        y += 3
+        y += 11.5 - ROW // next heading sits 11.5 mm below the last row
       }
 
       const memory = item.storage_gb
@@ -354,14 +359,17 @@ export default function DiagnosticsReportPage() {
 
       // ---- Device Information ----
       heading('Device Information')
-      doc.setFont('helvetica', 'bold'); doc.setFontSize(13)
-      doc.text(item.model || 'Unknown Model', X, y); y += 8
+      y += 4.4
+      doc.setFont('helvetica', 'bold'); doc.setFontSize(15)
+      doc.text(item.model || 'Unknown Model', HX, y)
+      y += 10.7
       pairs([
         ['IMEI', item.imei, 'Version', version],
         ['Serial Number', serialNumber, 'Carrier', carrier],
         ['Model', item.model, 'Manufacture', manufacturer],
-        ['Color', item.color, 'Memory', memory],
-        ['ANumber', aNumber, 'Tester Name', testerName],
+        ['Color', item.color, 'Grade', grade],
+        ['Memory', memory, 'ANumber', aNumber],
+        ['Tester Name', testerName],
       ])
 
       // ---- Battery Information ----
@@ -383,45 +391,32 @@ export default function DiagnosticsReportPage() {
       // ---- Parts Information ----
       const parts = partsRows.filter(r => r.component.trim())
       if (parts.length > 0) {
-        y += 2
-        heading('Parts Information', true)
+        heading('Parts Information', 30)
         autoTable(doc, {
           head: [['Test Item', 'Factory Value', 'Read Value', 'Result']],
           body: parts.map(r => [r.component, r.factoryValue || 'N/A', r.readValue || 'N/A', r.result]),
-          startY: y,
-          margin: { left: X, right: X, bottom: BOTTOM },
+          startY: y + 0.6,
+          margin: { top: TOP, left: HX, right: 4, bottom: BOTTOM },
           theme: 'plain',
-          styles: { fontSize: 8, cellPadding: { top: 0.8, bottom: 0.8, left: 0.5, right: 1 }, textColor: 0 },
-          headStyles: { fontSize: 11, fontStyle: 'bold' },
-          columnStyles: { 0: { cellWidth: 28 }, 1: { cellWidth: 66 }, 2: { cellWidth: 66 }, 3: { cellWidth: 30 } },
+          styles: { font: 'helvetica', fontSize: 8.5, cellPadding: { top: 0.3, bottom: 0.3, left: 0, right: 1 }, textColor: 0, valign: 'middle', overflow: 'linebreak' },
+          headStyles: { fontSize: 12, fontStyle: 'bold', valign: 'bottom', cellPadding: { top: 0.5, bottom: 0.6, left: 0, right: 1 } },
+          columnStyles: { 0: { cellWidth: 41.5 }, 1: { cellWidth: 58.5 }, 2: { cellWidth: 58.5 }, 3: { cellWidth: 43 } },
           didParseCell: d => {
             if (d.section === 'body' && d.column.index === 3) d.cell.styles.textColor = resultColor(String(d.cell.raw))
           },
         })
         // @ts-expect-error autoTable adds lastAutoTable to the doc
-        y = doc.lastAutoTable.finalY + 8
+        y = doc.lastAutoTable.finalY + 10
       }
 
       // ---- Wipe Information ----
       heading('Wipe Information')
-      newPageIfNeeded(14)
-      doc.setFontSize(10.5)
-      doc.setFont('helvetica', 'bold'); doc.text('OS Version :', X + 1, y)
-      doc.setFont('helvetica', 'normal'); doc.text(osVersion || 'N/A', X + 45, y)
-      doc.setFont('helvetica', 'bold'); doc.text('Wiped Result :', 95, y)
-      const wipedLabelW = doc.getTextWidth('Wiped Result : ')
-      doc.setFont('helvetica', 'normal'); doc.text(wipedResult || 'N/A', 95 + wipedLabelW, y)
-      y += 6.5
-      doc.setFont('helvetica', 'bold'); doc.text('Operation :', X + 1, y)
-      doc.setFont('helvetica', 'normal'); doc.text(operation || 'N/A', X + 45, y)
-      y += 12
+      pairs([
+        ['OS Version', osVersion, 'Wiped Result', wipedResult],
+        ['Operation', operation],
+      ])
 
       // ---- Diagnostics Information: two columns of test / result ----
-      newPageIfNeeded(24)
-      doc.setFillColor(...BAND)
-      doc.rect(X + 1, y - 7, 75, 0.9, 'F')
-      heading('Diagnostics Information')
-      y += 2
       const tests = checklist.filter(c => c.name.trim())
       const half = Math.ceil(tests.length / 2)
       const body: string[][] = []
@@ -429,21 +424,32 @@ export default function DiagnosticsReportPage() {
         const a = tests[i * 2], b = tests[i * 2 + 1]
         body.push([a?.name || '', a?.result || '', b?.name || '', b?.result || ''])
       }
+      // Keep the whole block (heading, tests, score row) together, as in the
+      // sample: start a new page if it does not fit on this one.
+      const blockH = 11 + half * ROW + 8 + 36
+      if (y + blockH > H - BOTTOM) { doc.addPage(); y = TOP }
+      heading('Diagnostics Information')
+      y += 0.2 // first row baseline about 11 mm under the heading
       autoTable(doc, {
         body,
         startY: y,
-        margin: { left: X, right: X, bottom: BOTTOM },
+        margin: { top: TOP, left: LX - 0.4, right: 4, bottom: BOTTOM },
         theme: 'plain',
-        styles: { fontSize: 11, fontStyle: 'bold', cellPadding: { top: 1, bottom: 1, left: 0.5, right: 1 }, textColor: 0 },
-        columnStyles: { 0: { cellWidth: 72 }, 1: { cellWidth: 23 }, 2: { cellWidth: 60 }, 3: { cellWidth: 25 } },
+        styles: { font: 'helvetica', fontSize: 14, fontStyle: 'bold', minCellHeight: ROW, cellPadding: { top: 0.5, bottom: 0.5, left: 0.4, right: 1 }, textColor: 0, valign: 'middle' },
+        columnStyles: { 0: { cellWidth: 75 }, 1: { cellWidth: 25 }, 2: { cellWidth: 75 }, 3: { cellWidth: 25 } },
         didParseCell: d => {
           if (d.column.index === 1 || d.column.index === 3) d.cell.styles.textColor = resultColor(String(d.cell.raw))
         },
       })
       // @ts-expect-error autoTable adds lastAutoTable to the doc
-      y = doc.lastAutoTable.finalY + 10
+      y = doc.lastAutoTable.finalY + 3.6
 
-      // ---- Testing score, date and QR ----
+      // Thin grey divider above the score row
+      doc.setDrawColor(225, 225, 225); doc.setLineWidth(0.3)
+      doc.line(5, y, 204.5, y)
+      y += 6.7
+
+      // ---- Testing score, stamp and QR ----
       const scored = tests.filter(t => t.result !== 'N/A')
       const score = scored.length ? Math.round((scored.filter(t => t.result === 'Pass').length / scored.length) * 100) : 0
       const qrText = [
@@ -456,25 +462,21 @@ export default function DiagnosticsReportPage() {
         `Date: ${reportDate}`,
       ].filter(Boolean).join('\n')
       const qrDataUrl = await QRCode.toDataURL(qrText, { margin: 1, width: 240 })
+      newPageIfNeeded(32)
+      const top = y
 
-      newPageIfNeeded(62)
-      // QR code at the right of the diagnostics heading (like the sample)
-      // is placed below instead, beside the stamp, to keep the tests column clear.
+      // Score box: thin green border, "Testing Score  N", five stars, date below
+      const boxX = 7.4, boxW = 61.6, boxH = 17.8
+      doc.setDrawColor(...GREEN); doc.setLineWidth(0.7)
+      doc.rect(boxX, top, boxW, boxH, 'S')
+      const label = 'Testing Score', scoreText = String(score)
+      doc.setFont('helvetica', 'bold')
+      doc.setFontSize(10); const lw = doc.getTextWidth(label)
+      doc.setFontSize(12.5); const sw = doc.getTextWidth(scoreText)
+      const startX = boxX + (boxW - (lw + 5 + sw)) / 2
+      doc.setFontSize(10); doc.setTextColor(0, 0, 0); doc.text(label, startX, top + 6.3)
+      doc.setFontSize(12.5); doc.setTextColor(...GREEN); doc.text(scoreText, startX + lw + 5, top + 6)
 
-      // Score box: green border, "Testing Score  N", five stars, date below.
-      const boxX = X - 3, boxY = y, boxW = 66, boxH = 26
-      doc.setDrawColor(...GREEN); doc.setLineWidth(1.2)
-      doc.roundedRect(boxX, boxY, boxW, boxH, 1, 1, 'S')
-      doc.setFont('helvetica', 'bold'); doc.setFontSize(13); doc.setTextColor(0, 0, 0)
-      const label = 'Testing Score'
-      const scoreText = String(score)
-      doc.setFontSize(13); const lw = doc.getTextWidth(label)
-      doc.setFontSize(19); const sw = doc.getTextWidth(scoreText)
-      const startX = boxX + (boxW - (lw + 8 + sw)) / 2
-      doc.setFontSize(13); doc.text(label, startX, boxY + 10)
-      doc.setFontSize(19); doc.setTextColor(...GREEN); doc.text(scoreText, startX + lw + 8, boxY + 10.5)
-
-      // Stars: filled for each 20 points (rounded), outline for the rest.
       const STAR_GREEN: [number, number, number] = [95, 190, 95]
       const filled = Math.round(score / 20)
       const star = (cx: number, cy: number, r: number, fill: boolean) => {
@@ -485,65 +487,41 @@ export default function DiagnosticsReportPage() {
           pts.push([cx + rad * Math.cos(ang), cy + rad * Math.sin(ang)])
         }
         const segs = pts.slice(1).map((pt, k) => [pt[0] - pts[k][0], pt[1] - pts[k][1]])
-        doc.setFillColor(...STAR_GREEN); doc.setDrawColor(...STAR_GREEN); doc.setLineWidth(0.4)
+        doc.setFillColor(...STAR_GREEN); doc.setDrawColor(...STAR_GREEN); doc.setLineWidth(0.3)
         doc.lines(segs, pts[0][0], pts[0][1], [1, 1], fill ? 'F' : 'S', true)
       }
-      const r = 3.6, gap = 9.2
-      const firstX = boxX + boxW / 2 - 2 * gap
-      for (let k = 0; k < 5; k++) star(firstX + k * gap, boxY + 18.5, r, k < filled)
+      for (let k = 0; k < 5; k++) star(boxX + boxW / 2 + (k - 2) * 6.3, top + 11.6, 2.7, k < filled)
+      doc.setFont('helvetica', 'normal'); doc.setFontSize(9.5); doc.setTextColor(0, 0, 0)
+      doc.text(`Date: ${reportDate}`, boxX + boxW / 2, top + 22.3, { align: 'center' })
 
-      doc.setFont('helvetica', 'normal'); doc.setFontSize(12); doc.setTextColor(0, 0, 0)
-      doc.text(`Date: ${reportDate}`, boxX + boxW / 2, boxY + boxH + 8, { align: 'center' })
-
-      // "TESTED / APPROVED" round stamp with the approver underneath.
-      const cx = 105, cy = boxY + 12.8, R = 12.8
-      doc.setDrawColor(25, 25, 25); doc.setTextColor(25, 25, 25)
-      doc.setLineWidth(1.1); doc.circle(cx, cy, R, 'S')
-      doc.setLineWidth(0.5); doc.circle(cx, cy, R * 0.87, 'S')
-      doc.setLineWidth(0.5); doc.circle(cx, cy, R * 0.51, 'S')
-      const arcText = (text: string, radius: number, startDeg: number, endDeg: number, top: boolean) => {
-        doc.setFont('helvetica', 'bold'); doc.setFontSize(5.2)
-        const chars = text.split('')
-        chars.forEach((ch, idx) => {
-          const t = chars.length === 1 ? 0.5 : idx / (chars.length - 1)
-          const deg = startDeg + (endDeg - startDeg) * t
-          const rad = (deg * Math.PI) / 180
-          const px = cx + radius * Math.cos(rad), py = cy + radius * Math.sin(rad)
-          const rot = top ? -(deg + 90) : -(deg - 90)
-          doc.text(ch, px, py, { angle: rot, align: 'center', baseline: 'middle' })
-        })
-      }
-      arcText('APPROVED', R * 0.69, 238, 302, true)
-      arcText('APPROVED', R * 0.69, 122, 58, false)
-      // Band across the middle with TESTED, slightly tilted like a stamp
-      doc.setFillColor(255, 255, 255)
-      doc.setLineWidth(0.8)
-      const tilt = -11, tr = (tilt * Math.PI) / 180
-      const bw = 2 * R + 3, bh = 5.8
-      const corner = (dx: number, dy: number): [number, number] => [cx + dx * Math.cos(tr) - dy * Math.sin(tr), cy + dx * Math.sin(tr) + dy * Math.cos(tr)]
-      const c1 = corner(-bw / 2, -bh / 2), c2 = corner(bw / 2, -bh / 2), c3 = corner(bw / 2, bh / 2), c4 = corner(-bw / 2, bh / 2)
-      doc.lines([[c2[0] - c1[0], c2[1] - c1[1]], [c3[0] - c2[0], c3[1] - c2[1]], [c4[0] - c3[0], c4[1] - c3[1]]], c1[0], c1[1], [1, 1], 'FD', true)
-      doc.setFont('helvetica', 'bold'); doc.setFontSize(13)
-      doc.text('TESTED', cx, cy, { angle: -tilt, align: 'center', baseline: 'middle' })
-      doc.setFontSize(4.6); doc.text('* * *', cx, cy - 5, { align: 'center', baseline: 'middle' })
-      doc.text('* * *', cx, cy + 5.5, { align: 'center', baseline: 'middle' })
-
-      doc.setFont('helvetica', 'normal'); doc.setFontSize(12); doc.setTextColor(0, 0, 0)
-      doc.text('Approved by DrFones', cx, cy + R + 8, { align: 'center' })
-
-      // QR to the far right, for scanning the device summary
-      doc.addImage(qrDataUrl, 'PNG', 159, boxY, 25.7, 25.7)
-      // Under the QR: the site, on the same line as "Approved by" and "Date"
+      // "TESTED / APPROVED" stamp image (public/tested-stamp.png), approver underneath
+      const cx = 105, cy = top + 11.5, R = 12.3
+      try {
+        const res = await fetch('/tested-stamp.png')
+        if (res.ok) {
+          const blob = await res.blob()
+          const stamp = await new Promise<string>((resolve, reject) => {
+            const r = new FileReader()
+            r.onload = () => resolve(r.result as string)
+            r.onerror = reject
+            r.readAsDataURL(blob)
+          })
+          doc.addImage(stamp, 'PNG', cx - R, cy - R, R * 2, R * 2)
+        }
+      } catch { /* stamp missing: leave the space empty */ }
       doc.setFont('helvetica', 'normal'); doc.setFontSize(10); doc.setTextColor(0, 0, 0)
-      doc.text('ifix.glpwms.com', 159 + 25.7 / 2, cy + R + 8, { align: 'center' })
-      y = boxY + boxH + 18
+      doc.text('Approved by DrFones', cx, top + 27.9, { align: 'center' })
 
-      // ---- Page numbers ----
+      // QR at the right, the site underneath
+      doc.addImage(qrDataUrl, 'PNG', 158, top - 2.7, 26, 26)
+      doc.setFont('helvetica', 'normal'); doc.setFontSize(10); doc.setTextColor(0, 0, 0)
+      doc.text('www.drfonesltd.com', 171, top + 27.3, { align: 'center' })
+
+      // ---- Header on every page (the sample has no page numbers) ----
       const pageCount = doc.getNumberOfPages()
       for (let pg = 1; pg <= pageCount; pg++) {
         doc.setPage(pg)
-        doc.setFont('helvetica', 'normal'); doc.setFontSize(8); doc.setTextColor(140, 140, 140)
-        doc.text(`Page ${pg} of ${pageCount}`, W - X, H - 8, { align: 'right' })
+        drawHeader()
       }
 
       doc.save(`Diagnostics_${item.imei}.pdf`)
@@ -638,6 +616,7 @@ export default function DiagnosticsReportPage() {
               <input value={manufacturer} onChange={(e) => setManufacturer(e.target.value)} placeholder="Manufacture" className="border border-gray-300 rounded-lg p-2 text-sm" />
               <input value={aNumber} onChange={(e) => setANumber(e.target.value)} placeholder="ANumber (e.g. A2881)" className="border border-gray-300 rounded-lg p-2 text-sm" />
               <input value={testerName} onChange={(e) => setTesterName(e.target.value)} placeholder="Tester Name" className="border border-gray-300 rounded-lg p-2 text-sm" />
+              <input value={grade} onChange={(e) => setGrade(e.target.value)} placeholder="Grade (e.g. A2)" className="border border-gray-300 rounded-lg p-2 text-sm" />
               <label className="text-xs text-gray-500 flex flex-col gap-1">Report date
                 <input type="date" value={reportDate} onChange={(e) => setReportDate(e.target.value)} className="border border-gray-300 rounded-lg p-2 text-sm" />
               </label>
