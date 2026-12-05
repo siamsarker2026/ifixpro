@@ -1,6 +1,6 @@
 'use client'
 
-import { useEffect, useState, useCallback, useMemo } from 'react'
+import { useEffect, useState, useCallback } from 'react'
 import Link from 'next/link'
 import * as XLSX from 'xlsx'
 
@@ -10,7 +10,7 @@ type Summary = { devices: number; tests: number; calls: number; failed: number }
 type Log = {
   id: number; created_at: string; status: number; dry_run: boolean; received: number
   inserted: number; updated: number; skipped_older: number; rejected: number
-  imeis: string[]; error: string | null; source_ip: string | null
+  error: string | null; source_ip: string | null
 }
 type Device = {
   imei: string; model: string | null; gb: string | null; color: string | null; carrier: string | null
@@ -21,7 +21,8 @@ type Device = {
 type Data = {
   date: string; today: string; lastPushAt: string | null
   stats: { today: Summary; yesterday: Summary; week: Summary; day: Summary }
-  logs: Log[]; devices: Device[]
+  logs: Log[]; latest: Device[]; logLimit: number
+  stations: { name: string; total: number; added: number; updated: number; failed: number; grades: Record<string, number> }[]
 }
 
 const fmt = (iso: string | null) =>
@@ -50,31 +51,18 @@ function Stat({ label, s, active, onClick }: { label: string; s: Summary; active
 export default function DrfonePushesPage() {
   const [date, setDate] = useState('')
   const [data, setData] = useState<Data | null>(null)
-  const [setupNeeded, setSetupNeeded] = useState(false)
+  const [setupNeeded, setSetupNeeded] = useState<'' | 'log' | 'stats'>('')
   const [error, setError] = useState('')
   const [loading, setLoading] = useState(true)
   const [tab, setTab] = useState<'devices' | 'log'>('devices')
   const [station, setStation] = useState<string | null>(null)
   const [showTests, setShowTests] = useState(false)
 
-  // Per tester name (station / PC) for the chosen day, real devices only
-  const stations = useMemo(() => {
-    const m = new Map<string, { name: string; total: number; added: number; updated: number; failed: number; grades: Map<string, number> }>()
-    for (const d of data?.devices || []) {
-      if (d.is_test) continue
-      const name = d.tester_name?.trim() || '(no tester name)'
-      const s = m.get(name) || { name, total: 0, added: 0, updated: 0, failed: 0, grades: new Map() }
-      s.total++
-      if (d.is_new) s.added++; else s.updated++
-      if (d.fail?.trim()) s.failed++
-      if (d.grade) s.grades.set(d.grade, (s.grades.get(d.grade) || 0) + 1)
-      m.set(name, s)
-    }
-    return [...m.values()].sort((a, b) => b.total - a.total)
-  }, [data])
+  // Per station counts come from the database (every device of the day)
+  const stations = data?.stations || []
 
-  const testCount = data?.devices.filter(d => d.is_test).length || 0
-  const shown = (data?.devices || []).filter(d =>
+  const testCount = data?.latest.filter(d => d.is_test).length || 0
+  const shown = (data?.latest || []).filter(d =>
     (showTests || !d.is_test) &&
     (!station || (d.tester_name?.trim() || '(no tester name)') === station)
   )
@@ -86,8 +74,8 @@ export default function DrfonePushesPage() {
       const res = await fetch(`/api/drfone/pushes${d ? `?date=${d}` : ''}`, { cache: 'no-store' })
       const json = await res.json()
       if (!res.ok) throw new Error(json.error || 'Could not load')
-      if (json.setupNeeded) { setSetupNeeded(true); setData(null); return }
-      setSetupNeeded(false)
+      if (json.setupNeeded) { setSetupNeeded(json.setupNeeded); setData(null); return }
+      setSetupNeeded('')
       setData(json)
       if (!d) setDate(json.date)
     } catch (e: any) {
@@ -135,7 +123,7 @@ export default function DrfonePushesPage() {
 
       {setupNeeded && (
         <div className="p-4 bg-amber-50 border border-amber-200 rounded-lg text-sm text-amber-900">
-          The push log table isn&apos;t set up yet. Run <code>docs/drfone-push-log.sql</code> once in the Master Supabase project&apos;s SQL Editor, then reload this page.
+          {setupNeeded === 'log' ? 'The push log table isn\u2019t set up yet.' : 'The push counting functions aren\u2019t set up yet.'} Run <code>{setupNeeded === 'log' ? 'docs/drfone-push-log.sql' : 'docs/drfone-push-stats.sql'}</code> once in the Master Supabase project&apos;s SQL Editor, then reload this page.
         </div>
       )}
       {error && <div className="p-4 bg-red-50 border border-red-200 rounded-lg text-sm text-red-700">{error}</div>}
@@ -172,7 +160,7 @@ export default function DrfonePushesPage() {
                       <td className="px-3 py-2">{s.added}</td>
                       <td className="px-3 py-2">{s.updated}</td>
                       <td className={`px-3 py-2 ${s.failed ? 'text-red-600' : ''}`}>{s.failed}</td>
-                      <td className="px-3 py-2 text-xs text-gray-600">{[...s.grades].sort().map(([g, n]) => `${g}: ${n}`).join(' · ')}</td>
+                      <td className="px-3 py-2 text-xs text-gray-600">{Object.entries(s.grades).map(([g, n]) => `${g}: ${n}`).join(' · ')}</td>
                     </tr>
                   ))}
                 </tbody>
@@ -215,6 +203,9 @@ export default function DrfonePushesPage() {
               </div>
             </div>
 
+            <p className="px-4 py-2 text-xs text-gray-500 border-b">
+              Showing the latest {tab === 'devices' ? `${data.latest.length} devices` : `${data.logs.length} push calls`} of the day{station ? ' (this station only)' : ''}. Counts above include everything.
+            </p>
             <div className="overflow-x-auto">
               {loading ? (
                 <p className="p-6 text-sm text-gray-500">Loading...</p>

@@ -22,16 +22,33 @@ let cachedAt = 0
 let inflight: Promise<Access> | null = null
 const listeners = new Set<(a: Access) => void>()
 
-async function fetchAccess(): Promise<Access> {
+// "Access Denied" used to appear when this request failed for a moment: most
+// often the login token had just expired (it lasts an hour, and a laptop
+// waking from sleep sends the request before the token is renewed). A failure
+// is now never taken as "no access": the session is renewed and the request
+// tried again, and if it still fails the last known access is kept.
+async function fetchOnce(): Promise<{ ok: true; access: Access } | { ok: false; status: number }> {
   try {
     const res = await fetch('/api/me/access', { cache: 'no-store' })
-    if (!res.ok) return { role: null, modules: [] }
+    if (!res.ok) return { ok: false, status: res.status }
     const data = await res.json()
-    return { role: data.role ?? null, modules: Array.isArray(data.modules) ? data.modules : [] }
+    return { ok: true, access: { role: data.role ?? null, modules: Array.isArray(data.modules) ? data.modules : [] } }
   } catch {
-    // Leave access empty: nothing is shown rather than everything
-    return { role: null, modules: [] }
+    return { ok: false, status: 0 }
   }
+}
+
+async function fetchAccess(): Promise<Access> {
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const r = await fetchOnce()
+    if (r.ok) return r.access
+    if (r.status === 403) return { role: null, modules: [] } // a real "no"
+    // Expired token or network blip: renew the session, wait a moment, retry
+    try { if (r.status === 401) await supabase.auth.refreshSession(); else await supabase.auth.getSession() } catch {}
+    await new Promise(res => setTimeout(res, 600 * (attempt + 1)))
+  }
+  // Still failing: keep what we knew rather than locking the user out
+  return cached ?? { role: null, modules: [] }
 }
 
 function loadAccess(): Promise<Access> {

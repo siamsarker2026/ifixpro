@@ -27,118 +27,88 @@ function dubaiToday() {
 }
 const dayStart = (d: string) => new Date(`${d}T00:00:00${TZ}`)
 
-// Fake/sample data: IMEI failing the check digit, long runs of zeros
-// (e.g. 350000000000001), or a placeholder serial like ABCDEFGH1234.
-function luhnOk(imei: string) {
-  if (!/^\d{15}$/.test(imei)) return false
-  let sum = 0
-  for (let i = 0; i < 15; i++) {
-    let d = Number(imei[i])
-    if (i % 2 === 1) { d *= 2; if (d > 9) d -= 9 }
-    sum += d
-  }
-  return sum % 10 === 0
-}
-function isTestImei(imei: string) {
-  return !luhnOk(imei) || /0{8,}/.test(imei)
-}
-const isTestSerial = (serial: unknown) => /^ABCDEFGH/i.test(String(serial || ''))
-
-type Log = {
-  id: number; created_at: string; status: number; dry_run: boolean; received: number
-  inserted: number; updated: number; skipped_older: number; rejected: number
-  imeis: string[]; error: string | null; source_ip: string | null
-}
-
-function summarise(logs: Log[]) {
-  // Counts real devices only; test devices are counted apart
-  const devices = new Set<string>()
-  const tests = new Set<string>()
-  let calls = 0, failed = 0
-  for (const l of logs) {
-    calls++
-    if (l.status >= 400) failed++
-    if (l.status === 200 && !l.dry_run) {
-      l.imeis.forEach(i => (isTestImei(i) ? tests : devices).add(i))
-    }
-  }
-  return { devices: devices.size, tests: tests.size, calls, failed }
-}
+const LOG_LIMIT = 20 // newest push calls listed for a day
+const LATEST = 20   // newest devices shown for a day
 
 export async function GET(request: NextRequest) {
-  const access = await getCallerAccess(request)
-  if (!access.ok) return NextResponse.json({ error: access.error }, { status: access.status })
-  if (!canAccessModule(access.modules, 'stock-master')) {
-    return NextResponse.json({ error: 'Forbidden' }, { status: 403 })
-  }
-
   const today = dubaiToday()
   const asked = new URL(request.url).searchParams.get('date') || today
   if (!/^\d{4}-\d{2}-\d{2}$/.test(asked) || isNaN(dayStart(asked).getTime())) {
     return NextResponse.json({ error: 'Invalid date' }, { status: 400 })
   }
 
+  // Check the caller and read the data at the same time (the access check
+  // is a few network round trips); nothing is sent unless access is allowed.
+  const dataP = build(today, asked)
+  dataP.catch(() => {}) // a denied caller never awaits it
+  const access = await getCallerAccess(request)
+  if (!access.ok) return NextResponse.json({ error: access.error }, { status: access.status })
+  if (!canAccessModule(access.modules, 'stock-master')) {
+    return NextResponse.json({ error: 'Forbidden' }, { status: 403 })
+  }
+  return dataP
+}
+
+async function build(today: string, asked: string): Promise<NextResponse> {
   const db = master()
   const todayStart = dayStart(today).getTime()
-  const weekFrom = new Date(todayStart - 6 * DAY_MS).toISOString()
-  const from = dayStart(asked)
-  const to = new Date(from.getTime() + DAY_MS)
+  const iso = (t: number) => new Date(t).toISOString()
+  const from = dayStart(asked).getTime()
+  const range = (a: number, b: number) => ({ p_from: iso(a), p_to: iso(b) })
 
-  const [week, day, last] = await Promise.all([
-    db.from('drfone_push_log').select('*').gte('created_at', weekFrom).order('created_at', { ascending: false }).limit(5000),
-    db.from('drfone_push_log').select('*').gte('created_at', from.toISOString()).lt('created_at', to.toISOString()).order('created_at', { ascending: false }).limit(1000),
+  // All counting happens in the database (docs/drfone-push-stats.sql), so the
+  // numbers are complete however many pushes there are.
+  const [tdy, yst, wk, day, stations, logs, last, recent] = await Promise.all([
+    db.rpc('drfone_push_summary', range(todayStart, todayStart + DAY_MS)),
+    db.rpc('drfone_push_summary', range(todayStart - DAY_MS, todayStart)),
+    db.rpc('drfone_push_summary', range(todayStart - 6 * DAY_MS, todayStart + DAY_MS)),
+    db.rpc('drfone_push_summary', range(from, from + DAY_MS)),
+    db.rpc('drfone_push_stations', range(from, from + DAY_MS)),
+    db.from('drfone_push_log')
+      .select('id,created_at,status,dry_run,received,inserted,updated,skipped_older,rejected,error,source_ip')
+      .gte('created_at', iso(from)).lt('created_at', iso(from + DAY_MS))
+      .order('created_at', { ascending: false }).limit(LOG_LIMIT),
     db.from('drfone_push_log').select('created_at').eq('status', 200).eq('dry_run', false).order('created_at', { ascending: false }).limit(1),
+    db.from('drfone_push_log').select('created_at,imeis').eq('status', 200).eq('dry_run', false)
+      .gte('created_at', iso(from)).lt('created_at', iso(from + DAY_MS))
+      .order('created_at', { ascending: false }).limit(LATEST),
   ])
 
-  if (week.error || day.error) {
-    const msg = (week.error || day.error)!.message
-    // Table not created yet: tell the page so it can show the setup step
-    if (/drfone_push_log/.test(msg)) return NextResponse.json({ setupNeeded: true })
-    console.error('drfone pushes: read failed', msg)
-    return NextResponse.json({ error: 'Database error' }, { status: 500 })
-  }
-
-  const weekLogs = (week.data || []) as Log[]
-  const dayLogs = (day.data || []) as Log[]
-  const yStart = todayStart - DAY_MS
-  const inRange = (l: Log, a: number, b: number) => {
-    const t = new Date(l.created_at).getTime()
-    return t >= a && t < b
-  }
-
-  // Devices written on the chosen day, newest push first, each IMEI once
-  const imeis: string[] = []
+  // The latest few devices pushed that day, newest first, each IMEI once
   const pushedAt = new Map<string, string>()
-  for (const l of dayLogs) {
-    if (l.status !== 200 || l.dry_run) continue
-    for (const i of l.imeis) if (!pushedAt.has(i)) { pushedAt.set(i, l.created_at); imeis.push(i) }
+  for (const l of (recent.data || []) as { created_at: string; imeis: string[] }[]) {
+    for (const i of l.imeis || []) if (pushedAt.size < LATEST && !pushedAt.has(i)) pushedAt.set(i, l.created_at)
   }
-  const devices: any[] = []
-  for (let i = 0; i < imeis.length; i += 200) {
-    const { data } = await db
-      .from('device_master')
+  let latest: any[] = []
+  if (pushedAt.size) {
+    const { data } = await db.from('device_master')
       .select('imei,serial,model,gb,color,carrier,grade,tester_name,test_time,battery_health,fail,created_at')
-      .in('imei', imeis.slice(i, i + 200))
-    ;(data || []).forEach(d => devices.push({
+      .in('imei', [...pushedAt.keys()])
+    latest = (data || []).map(d => ({
       ...d,
       pushed_at: pushedAt.get(d.imei),
       is_new: Math.abs(new Date(d.created_at).getTime() - new Date(pushedAt.get(d.imei)!).getTime()) < 120_000,
-      is_test: isTestImei(d.imei) || isTestSerial(d.serial),
+      is_test: /0{8,}/.test(d.imei) || /^ABCDEFGH/i.test(String(d.serial || '')),
     }))
+      .sort((a, b) => String(b.pushed_at).localeCompare(String(a.pushed_at)))
   }
-  devices.sort((a, b) => String(b.pushed_at).localeCompare(String(a.pushed_at)))
+
+  const err = [tdy, yst, wk, day, stations, logs].find(r => r.error)?.error
+  if (err) {
+    if (/drfone_push_log/.test(err.message)) return NextResponse.json({ setupNeeded: 'log' })
+    if (/drfone_push_(summary|stations)|function/i.test(err.message)) return NextResponse.json({ setupNeeded: 'stats' })
+    console.error('drfone pushes: read failed', err.message)
+    return NextResponse.json({ error: 'Database error' }, { status: 500 })
+  }
 
   return NextResponse.json({
     date: asked,
     today,
-    stats: {
-      today: summarise(weekLogs.filter(l => inRange(l, todayStart, todayStart + DAY_MS))),
-      yesterday: summarise(weekLogs.filter(l => inRange(l, yStart, todayStart))),
-      week: summarise(weekLogs),
-      day: summarise(dayLogs),
-    },
+    stats: { today: tdy.data, yesterday: yst.data, week: wk.data, day: day.data },
+    stations: stations.data || [],
     lastPushAt: last.data?.[0]?.created_at || null,
-    logs: dayLogs,
-    devices,
+    logs: logs.data || [],
+    logLimit: LOG_LIMIT,
+    latest,
   })
 }
