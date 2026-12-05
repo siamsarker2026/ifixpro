@@ -1,7 +1,7 @@
 'use client'
 
 import Link from 'next/link'
-import { Box, Cpu, PackageX } from 'lucide-react'
+import { Box, Cpu } from 'lucide-react'
 import { useAllowedModules } from '@/hooks/useAllowedModules'
 import { moduleForPath } from '@/lib/modules'
 
@@ -14,13 +14,6 @@ const inventoryModules = [
     href: '/dashboard/box-builder',
     icon: Box,
     iconBg: 'bg-cyan-100 text-cyan-600',
-  },
-  {
-    title: 'Faulty Pockets',
-    description: 'Group faulty phones into labelled pockets by fault',
-    href: '/dashboard/box-builder/pockets',
-    icon: PackageX,
-    iconBg: 'bg-amber-100 text-amber-600',
   },
   {
     title: 'Parts Inventory',

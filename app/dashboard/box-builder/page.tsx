@@ -5,6 +5,7 @@ import React, { useState, useEffect, useRef } from 'react';
 import Link from 'next/link';
 import { supabase } from '@/lib/supabase'; // Fixed Supabase client import
 import { code128Svg } from '@/lib/code128';
+import { removeImeiFromBox, deleteClosedBoxIfEmpty } from '@/lib/boxItems';
 
 interface Box {
   id: string;
@@ -16,6 +17,7 @@ interface Box {
   closed_by?: string;
   closed_at?: string;
   profiles?: { full_name?: string; email?: string };
+  box_items?: { count: number }[];
 }
 
 interface BoxItem {
@@ -60,9 +62,10 @@ const boxGradeOf = (items: { grade?: string }[]) => {
 };
 
 export default function BoxBuilderDashboard() {
-  const [activeTab, setActiveTab] = useState<'open' | 'history'>('open');
   const [openBoxes, setOpenBoxes] = useState<Box[]>([]);
-  const [closedBoxes, setClosedBoxes] = useState<Box[]>([]);
+  const [findInput, setFindInput] = useState('');
+  const selectedBoxRef = useRef<Box | null>(null);
+  const [findMessage, setFindMessage] = useState('');
   const [loading, setLoading] = useState(true);
   const [creating, setCreating] = useState(false);
   const [selectedBox, setSelectedBox] = useState<Box | null>(null);
@@ -81,20 +84,34 @@ export default function BoxBuilderDashboard() {
     try {
       const { data, error } = await supabase
         .from('boxes')
-        .select(`*, profiles:created_by(full_name, email)`)
+        .select(`*, profiles:created_by(full_name, email), box_items(count)`)
+        .eq('status', 'OPEN') // closed boxes are opened by scanning their barcode
         .order('created_at', { ascending: false });
 
       if (error) throw error;
-
-      if (data) {
-        setOpenBoxes(data.filter((b: Box) => b.status === 'OPEN'));
-        setClosedBoxes(data.filter((b: Box) => b.status === 'CLOSED'));
-      }
+      if (data) setOpenBoxes(data as Box[]);
     } catch (err: any) {
       console.error('Error fetching boxes:', err.message);
     } finally {
       setLoading(false);
     }
+  };
+
+  // Scan (or type) a box number to open any box, open or closed
+  const handleFindBox = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const code = findInput.trim().toUpperCase();
+    if (!code) return;
+    setFindMessage('');
+    const { data, error } = await supabase
+      .from('boxes')
+      .select(`*, profiles:created_by(full_name, email)`)
+      .eq('box_number', code)
+      .maybeSingle();
+    if (error) { setFindMessage('Error: ' + error.message); return; }
+    if (!data) { setFindMessage(`No box found with number ${code}`); return; }
+    setFindInput('');
+    openBoxDetail(data as Box);
   };
 
   const handleCreateNewBox = async () => {
@@ -155,6 +172,7 @@ export default function BoxBuilderDashboard() {
   };
 
   const openBoxDetail = async (box: Box) => {
+    selectedBoxRef.current = box;
     setSelectedBox(box);
     setScanMessage(null);
     await loadBoxItems(box.id);
@@ -174,6 +192,7 @@ export default function BoxBuilderDashboard() {
         setBoxItems([]);
         return;
       }
+      const boxStatus = (selectedBoxRef.current?.id === boxId ? selectedBoxRef.current?.status : undefined);
 
       // One lookup for the whole box instead of one per phone
       let found: Record<string, any> = {};
@@ -203,6 +222,14 @@ export default function BoxBuilderDashboard() {
         };
       });
 
+      // A closed box with nothing left in it is deleted
+      if (enrichedItems.length === 0 && boxStatus === 'CLOSED') {
+        if (await deleteClosedBoxIfEmpty(boxId, 'CLOSED')) {
+          setSelectedBox(null); setBoxItems([]); await fetchBoxes();
+          alert('This closed box is empty, so it was deleted.');
+          return;
+        }
+      }
       setBoxItems(enrichedItems);
 
       // Keep the saved box grade in step with its phones (shown on box cards)
@@ -278,12 +305,8 @@ export default function BoxBuilderDashboard() {
         focusInput();
         return;
       }
-      if (prevBox) {
-        const pb: any = Array.isArray(prevBox.boxes) ? prevBox.boxes[0] : prevBox.boxes;
-        fromBox = ` · moved from box ${pb?.box_number || ''}`.trimEnd();
-      }
-      const { error: delErr } = await supabase.from('box_items').delete().eq('imei', imeiToScan);
-      if (delErr) throw delErr;
+      const moved = await removeImeiFromBox(imeiToScan);
+      if (moved) fromBox = ` · moved from box ${moved.box_number}${moved.deleted ? ' (now empty, deleted)' : ''}`;
 
       const { error: insertItemErr } = await supabase.from('box_items').insert({
         box_id: selectedBox.id,
@@ -444,6 +467,13 @@ export default function BoxBuilderDashboard() {
             📦 Box Builder
           </h1>
           {!selectedBox && (
+            <div className="flex items-center gap-2">
+            <Link
+              href="/dashboard/box-builder/pockets"
+              className="bg-amber-100 hover:bg-amber-200 text-amber-800 px-4 py-2 rounded-lg font-medium shadow-sm transition"
+            >
+              Faulty Pockets
+            </Link>
             <button
               onClick={handleCreateNewBox}
               disabled={creating}
@@ -451,6 +481,7 @@ export default function BoxBuilderDashboard() {
             >
               {creating ? 'Creating...' : '+ Create New Box'}
             </button>
+            </div>
           )}
         </div>
 
@@ -601,86 +632,48 @@ export default function BoxBuilderDashboard() {
           </div>
         ) : (
           <div>
-            <div className="flex border-b border-gray-200 mb-6">
-              <button
-                onClick={() => setActiveTab('open')}
-                className={`py-2.5 px-6 font-semibold text-sm border-b-2 transition ${
-                  activeTab === 'open'
-                    ? 'border-blue-600 text-blue-600'
-                    : 'border-transparent text-gray-500 hover:text-gray-700'
-                }`}
-              >
-                Open Boxes ({openBoxes.length})
-              </button>
-              <button
-                onClick={() => setActiveTab('history')}
-                className={`py-2.5 px-6 font-semibold text-sm border-b-2 transition ${
-                  activeTab === 'history'
-                    ? 'border-blue-600 text-blue-600'
-                    : 'border-transparent text-gray-500 hover:text-gray-700'
-                }`}
-              >
-                Box History / Closed ({closedBoxes.length})
-              </button>
-            </div>
+            <form onSubmit={handleFindBox} className="mb-4 flex flex-wrap items-center gap-2">
+              <input
+                value={findInput}
+                onChange={(e) => setFindInput(e.target.value)}
+                placeholder="Scan a box barcode to open any box (closed boxes too)..."
+                className="flex-1 min-w-[260px] border border-gray-300 rounded-lg px-4 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-blue-500"
+              />
+              <button type="submit" className="bg-gray-800 text-white px-4 py-2 rounded-lg text-sm font-medium">Open box</button>
+              {findMessage && <span className="w-full text-sm text-red-600">{findMessage}</span>}
+            </form>
 
+            <h2 className="text-sm font-bold text-gray-600 uppercase mb-2">Open boxes ({openBoxes.length})</h2>
             {loading ? (
               <div className="text-center py-12 text-gray-500">Loading boxes...</div>
             ) : (
-              <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
-                {(activeTab === 'open' ? openBoxes : closedBoxes).length === 0 ? (
-                  <div className="col-span-full text-center py-12 bg-white rounded-xl border border-gray-200 text-gray-400">
-                    No {activeTab === 'open' ? 'open' : 'closed'} boxes found.
-                  </div>
-                ) : (
-                  (activeTab === 'open' ? openBoxes : closedBoxes).map((box) => (
-                    <div
-                      key={box.id}
-                      className="bg-white p-5 rounded-xl border border-gray-200 shadow-sm hover:shadow-md transition flex flex-col justify-between"
-                    >
-                      <div>
-                        <div className="flex justify-between items-start mb-3">
-                          <h3 className="font-bold text-gray-900 text-lg">{box.box_number}</h3>
-                          <span
-                            className={`px-2 py-0.5 rounded text-xs font-semibold ${
-                              box.status === 'OPEN'
-                                ? 'bg-green-100 text-green-800'
-                                : 'bg-gray-100 text-gray-800'
-                            }`}
-                          >
-                            {box.grade}
-                          </span>
-                        </div>
-                        <div className="space-y-1 text-sm text-gray-600 mb-4">
-                          <p>
-                            <span className="font-medium">Status:</span> {box.status}
-                          </p>
-                          <p>
-                            <span className="font-medium">Created By:</span>{' '}
-                            {box.profiles?.full_name || box.profiles?.email || 'User'}
-                          </p>
-                          <p>
-                            <span className="font-medium">Created At:</span>{' '}
-                            {new Date(box.created_at).toLocaleDateString()}
-                          </p>
-                          {box.status === 'CLOSED' && box.closed_at && (
-                            <p>
-                              <span className="font-medium">Closed At:</span>{' '}
-                              {new Date(box.closed_at).toLocaleDateString()}
-                            </p>
-                          )}
-                        </div>
-                      </div>
-
-                      <button
-                        onClick={() => openBoxDetail(box)}
-                        className="w-full bg-gray-100 hover:bg-blue-600 hover:text-white text-gray-800 font-medium py-2 rounded-lg text-sm transition text-center"
-                      >
-                        {box.status === 'OPEN' ? 'Open & Scan ➔' : 'View Closed Box ➔'}
-                      </button>
-                    </div>
-                  ))
-                )}
+              <div className="bg-white rounded-xl border border-gray-200 overflow-x-auto">
+                <table className="w-full text-left text-sm">
+                  <thead>
+                    <tr className="border-b bg-gray-50 text-gray-600 text-xs uppercase tracking-wider">
+                      <th className="p-3">Box Number</th>
+                      <th className="p-3">Grade</th>
+                      <th className="p-3">Phones</th>
+                      <th className="p-3">Created By</th>
+                      <th className="p-3">Created At</th>
+                      <th className="p-3 text-right"></th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-gray-100">
+                    {openBoxes.length === 0 ? (
+                      <tr><td colSpan={6} className="text-center py-8 text-gray-400">No open boxes.</td></tr>
+                    ) : openBoxes.map((box) => (
+                      <tr key={box.id} className="hover:bg-blue-50 cursor-pointer" onClick={() => openBoxDetail(box)}>
+                        <td className="p-3 font-mono font-semibold text-gray-900">{box.box_number}</td>
+                        <td className="p-3"><span className="bg-green-100 text-green-800 px-2 py-0.5 rounded text-xs font-semibold">{box.grade}</span></td>
+                        <td className="p-3 font-semibold text-blue-600">{box.box_items?.[0]?.count ?? 0}</td>
+                        <td className="p-3 text-gray-600">{box.profiles?.full_name || box.profiles?.email || 'User'}</td>
+                        <td className="p-3 text-gray-600">{new Date(box.created_at).toLocaleString('en-GB')}</td>
+                        <td className="p-3 text-right"><span className="text-blue-600 font-medium text-xs">Open &amp; Scan ➔</span></td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
               </div>
             )}
           </div>

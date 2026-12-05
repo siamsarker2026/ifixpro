@@ -8,6 +8,7 @@ import autoTable from 'jspdf-autotable'
 import { supabase } from '@/lib/supabase'
 import { fetchUserNames } from '@/lib/userNames'
 import { code128Svg } from '@/lib/code128'
+import { removeImeiFromBox } from '@/lib/boxItems'
 import { playSuccess, playError } from '@/lib/sounds'
 
 // ---------------------------------------------------------------------------
@@ -178,19 +179,22 @@ export default function FaultyPocketsPage() {
 
     setBusy(true)
     try {
+      // Under repair (with a technician)? Blocked until it is received back.
+      const { data: inRepair } = await supabase
+        .from('repair_request_items')
+        .select('id')
+        .eq('imei', value)
+        .eq('current_status', 'Assigned')
+        .limit(1)
+      if (inRepair && inRepair.length > 0) {
+        setMsg({ text: `${value} is under repair. It can't be scanned until it is received back.`, type: 'error' })
+        return
+      }
+
       // In a box (open or closed)? Take it out of that box.
       let fromBox = ''
-      const { data: boxed } = await supabase
-        .from('box_items')
-        .select('id, boxes(box_number, status)')
-        .eq('imei', value)
-        .maybeSingle()
-      if (boxed) {
-        const bx: any = Array.isArray(boxed.boxes) ? boxed.boxes[0] : boxed.boxes
-        const { error: boxErr } = await supabase.from('box_items').delete().eq('id', boxed.id)
-        if (boxErr) throw new Error(boxErr.message)
-        fromBox = `, taken out of ${bx?.status === 'CLOSED' ? 'closed ' : ''}box ${bx?.box_number || ''}`.trimEnd()
-      }
+      const boxed = await removeImeiFromBox(value)
+      if (boxed) fromBox = `, taken out of ${boxed.status === 'CLOSED' ? 'closed ' : ''}box ${boxed.box_number}${boxed.deleted ? ' (now empty, deleted)' : ''}`
 
       // Device details from Stock Master (faulty phones may not be there yet)
       let model: string | null = null, color: string | null = null, gb: string | null = null, inMaster = false
@@ -419,7 +423,7 @@ export default function FaultyPocketsPage() {
             >
               {Object.entries(LABEL_SIZES).map(([k, v]) => <option key={k} value={k}>{v.label}</option>)}
             </select>
-            <Link href="/dashboard/inventory" className="px-3 py-1.5 border rounded-lg text-xs font-bold hover:bg-gray-50">← Inventory &amp; Boxes</Link>
+            <Link href="/dashboard/box-builder" className="px-3 py-1.5 border rounded-lg text-xs font-bold hover:bg-gray-50">← Box Builder</Link>
           </div>
         </div>
 
