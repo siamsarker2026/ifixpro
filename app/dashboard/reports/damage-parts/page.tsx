@@ -430,6 +430,25 @@ export default function DamagePartsPage() {
     XLSX.writeFile(wb, `Damage_Parts_${month}.xlsx`)
   }
 
+  // Qty grid: team -> people, one column per part type (pieces only)
+  const qtyGrid = () => {
+    const rows = records.filter(r => sDept === 'ALL' || r.department_id === sDept)
+    const cols = parts.filter(pt => rows.some(r => r.part_type_id === pt.id))
+    const sum = (rs: any[]) => cols.map(pt => rs.filter(r => r.part_type_id === pt.id).reduce((a, r) => a + r.qty, 0))
+    const total = (rs: any[]) => rs.reduce((a, r) => a + r.qty, 0)
+    const teams = departments
+      .map(d => {
+        const tr = rows.filter(r => r.department_id === d.id)
+        const ids = Array.from(new Set<string>(tr.map(r => r.person_id)))
+        const people = ids
+          .map(id => { const pr = tr.filter(r => r.person_id === id); return { name: personName.get(id) || 'Unknown', cells: sum(pr), total: total(pr) } })
+          .sort((a, b) => b.total - a.total || a.name.localeCompare(b.name))
+        return { name: d.name as string, cells: sum(tr), total: total(tr), people }
+      })
+      .filter(t => t.total > 0)
+    return { cols: cols.map(c => c.name as string), teams, cells: sum(rows), total: total(rows) }
+  }
+
   // Summary as one list: each person, then the part + model lines under them
   const summaryRows = () => {
     const rows: { kind: 'person' | 'line'; name: string; dept: string; part: string; model: string; qty: number; each: number; amt: number; cost: number }[] = []
@@ -453,34 +472,78 @@ export default function DamagePartsPage() {
       `Pieces: ${pivot.grand.qty}   |   Original price: ${money(pivot.grand.amt)} AED` + (pdfCost ? `   |   Our cost: ${money(pivot.grand.cost)} AED` : ''),
       14, 28
     )
-    const body: any[] = summaryRows().map(rw => rw.kind === 'person'
-      ? [
-          { content: `${rw.name}${rw.dept ? '  ·  ' + rw.dept : ''}`, colSpan: 2, styles: { fontStyle: 'bold', fillColor: [241, 245, 249] } },
-          { content: String(rw.qty), styles: { fontStyle: 'bold', fillColor: [241, 245, 249] } },
-          { content: '', styles: { fillColor: [241, 245, 249] } },
-          { content: money(rw.amt), styles: { fontStyle: 'bold', fillColor: [241, 245, 249] } },
-          ...(pdfCost ? [{ content: money(rw.cost), styles: { fontStyle: 'bold', fillColor: [241, 245, 249] } }] : [])
-        ]
-      : ['   ' + rw.part, rw.model, String(rw.qty), money(rw.each), money(rw.amt), ...(pdfCost ? [money(rw.cost)] : [])])
-    autoTable(doc, {
-      startY: 33,
-      head: [['Person / Part', 'Model', 'Qty', 'Price each', 'Original price (AED)', ...(pdfCost ? ['Our cost (AED)'] : [])]],
-      body,
-      foot: [['Total', '', String(pivot.grand.qty), '', money(pivot.grand.amt), ...(pdfCost ? [money(pivot.grand.cost)] : [])]],
+    const shadeP = [241, 245, 249] as [number, number, number]
+    const head = [['Person / Part', 'Model', 'Qty', 'Price each', 'Original price (AED)', ...(pdfCost ? ['Our cost (AED)'] : [])]]
+    const opts = {
       styles: { fontSize: 8 },
       columnStyles: {
-        0: { cellWidth: pdfCost ? 58 : 72 }, 1: { cellWidth: 30 }, 2: { cellWidth: 14, halign: 'center' },
-        3: { cellWidth: 22, halign: 'right' }, 4: { cellWidth: 32, halign: 'right' }, 5: { cellWidth: 26, halign: 'right' }
-      },
+        0: { cellWidth: pdfCost ? 58 : 72 }, 1: { cellWidth: 30 }, 2: { cellWidth: 14 },
+        3: { cellWidth: 22 }, 4: { cellWidth: 32 }, 5: { cellWidth: 26 }
+      } as any,
       // header, person rows and footer line up with the numbers below them
       didParseCell: (d: any) => {
         const i = d.column.index
-        if (i === 2) d.cell.styles.halign = 'center'
-        else if (i >= 3) d.cell.styles.halign = 'right'
-        else d.cell.styles.halign = 'left'
+        d.cell.styles.halign = i === 2 ? 'center' : i >= 3 ? 'right' : 'left'
       },
       headStyles: { fillColor: dark },
-      footStyles: { fillColor: [226, 232, 240], textColor: 20, fontStyle: 'bold' }
+      footStyles: { fillColor: [226, 232, 240] as [number, number, number], textColor: 20, fontStyle: 'bold' as const },
+      margin: { top: 14, bottom: 14 },
+    }
+    const pageH = doc.internal.pageSize.getHeight()
+    const ROW_H = 6.4
+    // One small table per person, so a person's block is never split over two pages
+    let y = 33
+    let showHead = true
+    pivot.byPerson.forEach((p, idx) => {
+      const last = idx === pivot.byPerson.length - 1
+      const rowsN = 1 + p.lineList.length + (showHead ? 1 : 0) + (last ? 1 : 0)
+      const need = rowsN * ROW_H
+      const room = pageH - 14 - y
+      if (need > room && need + ROW_H <= pageH - 28) { doc.addPage(); y = 14; showHead = true }
+      const body: any[] = [
+        [
+          { content: `${p.name}${p.dept ? '  ·  ' + p.dept : ''}`, colSpan: 2, styles: { fontStyle: 'bold', fillColor: shadeP } },
+          { content: String(p.total.qty), styles: { fontStyle: 'bold', fillColor: shadeP } },
+          { content: '', styles: { fillColor: shadeP } },
+          { content: money(p.total.amt), styles: { fontStyle: 'bold', fillColor: shadeP } },
+          ...(pdfCost ? [{ content: money(p.total.cost), styles: { fontStyle: 'bold', fillColor: shadeP } }] : [])
+        ],
+        ...p.lineList.map(l => ['   ' + l.part, l.model, String(l.qty), money(l.qty ? l.amt / l.qty : 0), money(l.amt), ...(pdfCost ? [money(l.cost)] : [])])
+      ]
+      const pageBefore = doc.getNumberOfPages()
+      autoTable(doc, {
+        ...opts,
+        startY: y,
+        head: showHead ? head : undefined,
+        body,
+        foot: last ? [['Total', '', String(pivot.grand.qty), '', money(pivot.grand.amt), ...(pdfCost ? [money(pivot.grand.cost)] : [])]] : undefined,
+        showFoot: 'lastPage',
+      })
+      y = (doc as any).lastAutoTable.finalY
+      // a block taller than a page still splits; keep the header on the next one
+      showHead = doc.getNumberOfPages() !== pageBefore
+    })
+    // Different content starts on its own page
+    doc.addPage()
+    doc.setFontSize(14)
+    doc.text(`Qty by part  —  ${month}   |   ${deptLabel}`, 14, 15)
+    const g = qtyGrid()
+    const shade = [241, 245, 249]
+    autoTable(doc, {
+      startY: 21,
+      margin: { top: 14, bottom: 14 },
+      rowPageBreak: 'avoid',
+      head: [['Team / Person', ...g.cols, 'Total']],
+      body: g.teams.flatMap(t => [
+        [t.name, ...t.cells.map(String), String(t.total)].map(c => ({ content: c, styles: { fontStyle: 'bold', fillColor: shade } })),
+        ...t.people.map(p => ['   ' + p.name, ...p.cells.map(n => n ? String(n) : '-'), String(p.total)])
+      ]) as any,
+      foot: [['Grand total', ...g.cells.map(String), String(g.total)]],
+      styles: { fontSize: 8, halign: 'center' },
+      columnStyles: { 0: { halign: 'left', cellWidth: 50 } },
+      didParseCell: (d: any) => { d.cell.styles.halign = d.column.index === 0 ? 'left' : 'center' },
+      headStyles: { fillColor: dark },
+      footStyles: { fillColor: [226, 232, 240], textColor: 20, fontStyle: 'bold' },
     })
     const deptSuffix = sDept === 'ALL' ? '' : `_${deptLabel.replace(/\s+/g, '')}`
     doc.save(`Damage_Parts_${month}${deptSuffix}.pdf`)
@@ -494,6 +557,14 @@ export default function DamagePartsPage() {
     aoa.push(['Grand total', '', '', '', pivot.grand.qty, '', pivot.grand.amt, pivot.grand.cost])
     const wb = XLSX.utils.book_new()
     XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(aoa), 'By person')
+    const g = qtyGrid()
+    const qa: (string | number)[][] = [['Team', 'Person', ...g.cols, 'Total']]
+    g.teams.forEach(t => {
+      qa.push([t.name, 'TEAM TOTAL', ...t.cells, t.total])
+      t.people.forEach(p => qa.push([t.name, p.name, ...p.cells, p.total]))
+    })
+    qa.push(['Grand total', '', ...g.cells, g.total])
+    XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(qa), 'Qty by part')
     const deptSuffix = sDept === 'ALL' ? '' : `_${(deptName.get(sDept) || '').replace(/\s+/g, '')}`
     XLSX.writeFile(wb, `Damage_Summary_${month}${deptSuffix}.xlsx`)
   }
@@ -771,6 +842,50 @@ export default function DamagePartsPage() {
             <div className="bg-white rounded-lg shadow-sm border"><p className="p-6 text-center text-sm text-gray-500">No entries for {month}.</p></div>
           ) : (
             <>
+              {(() => { const g = qtyGrid(); return (
+              <div className="bg-white rounded-lg shadow-sm border overflow-hidden">
+                <div className="p-4 border-b">
+                  <h3 className="font-bold text-gray-900 text-sm">Qty by part — {month}</h3>
+                  <p className="text-xs text-gray-500 mt-0.5">How many pieces of each part, per team and per person.</p>
+                </div>
+                <div className="overflow-x-auto">
+                  <table className="w-full text-xs">
+                    <thead className="bg-slate-900 text-white font-bold">
+                      <tr>
+                        <th className="p-3 text-left">Team / Person</th>
+                        {g.cols.map(c => <th key={c} className="p-3 text-center whitespace-nowrap">{c}</th>)}
+                        <th className="p-3 text-center">Total</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {g.teams.map(t => (
+                        <Fragment key={t.name}>
+                          <tr className="bg-slate-100 border-t-2 border-slate-300 font-bold text-slate-900">
+                            <td className="p-3">{t.name}</td>
+                            {t.cells.map((n, i) => <td key={i} className="p-3 text-center">{n}</td>)}
+                            <td className="p-3 text-center">{t.total}</td>
+                          </tr>
+                          {t.people.map(p => (
+                            <tr key={t.name + p.name} className="border-b hover:bg-slate-50 text-gray-700">
+                              <td className="p-2 pl-8">{p.name}</td>
+                              {p.cells.map((n, i) => <td key={i} className={`p-2 text-center ${n ? '' : 'text-gray-300'}`}>{n || '–'}</td>)}
+                              <td className="p-2 text-center font-semibold">{p.total}</td>
+                            </tr>
+                          ))}
+                        </Fragment>
+                      ))}
+                    </tbody>
+                    <tfoot>
+                      <tr className="bg-slate-200 font-bold border-t-2 border-slate-400 text-slate-900">
+                        <td className="p-3">Grand total</td>
+                        {g.cells.map((n, i) => <td key={i} className="p-3 text-center">{n}</td>)}
+                        <td className="p-3 text-center">{g.total}</td>
+                      </tr>
+                    </tfoot>
+                  </table>
+                </div>
+              </div>
+              ) })()}
               <div className="bg-white rounded-lg shadow-sm border overflow-hidden">
                 <div className="p-4 border-b">
                   <h3 className="font-bold text-gray-900 text-sm">By person — {month}</h3>
