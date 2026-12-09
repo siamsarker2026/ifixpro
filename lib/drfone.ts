@@ -32,6 +32,9 @@ export const FIELD_MAP: Record<string, string> = {
   testername: 'tester_name',
   time: 'test_time',
   simlock: 'sim_lock',
+  customername: 'customer_name',
+  invoiceno: 'invoice_no',
+  comments: 'comments',
 }
 
 export const COLUMNS = Array.from(new Set(Object.values(FIELD_MAP)))

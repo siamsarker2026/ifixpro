@@ -82,7 +82,7 @@ async function build(today: string, asked: string): Promise<NextResponse> {
   let latest: any[] = []
   if (pushedAt.size) {
     const { data } = await db.from('device_master')
-      .select('imei,serial,model,gb,color,carrier,grade,tester_name,test_time,battery_health,fail,created_at')
+      .select('imei,serial,model,gb,color,carrier,grade,tester_name,test_time,battery_health,fail,customer_name,invoice_no,comments,created_at')
       .in('imei', [...pushedAt.keys()])
     latest = (data || []).map(d => ({
       ...d,

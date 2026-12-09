@@ -35,7 +35,10 @@ const HEADER_MAP: Record<string, string> = {
   grade: 'grade',
   testername: 'tester_name',
   time: 'test_time',
-  simlock: 'sim_lock'
+  simlock: 'sim_lock',
+  customername: 'customer_name',
+  invoiceno: 'invoice_no',
+  comments: 'comments'
 }
 
 function normalizeHeader(h: string) {

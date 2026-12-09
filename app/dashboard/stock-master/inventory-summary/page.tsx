@@ -8,8 +8,8 @@ import * as XLSX from 'xlsx'
 const PAGE_SIZE = 50        // rows shown per page in the table
 const EXPORT_CHUNK = 1000   // rows per request while exporting
 
-const LIST_COLUMNS = 'imei, model, gb, color, grade, battery_health, cycle_count, is_fail'
-const EXPORT_COLUMNS = 'imei, model, gb, color, grade, battery_health, cycle_count, is_fail, serial, carrier'
+const LIST_COLUMNS = 'imei, model, gb, color, grade, battery_health, cycle_count, is_fail, customer_name, invoice_no, comments'
+const EXPORT_COLUMNS = 'imei, model, gb, color, grade, battery_health, cycle_count, is_fail, serial, carrier, customer_name, invoice_no, comments'
 
 type Filters = {
   model: string
@@ -185,7 +185,10 @@ export default function InventorySummaryPage() {
         'Cycle Count': d.cycle_count || '',
         Status: d.is_fail ? 'Fail' : 'Pass',
         Serial: d.serial || '',
-        Carrier: d.carrier || ''
+        Carrier: d.carrier || '',
+        Customer: d.customer_name || '',
+        'Invoice No': d.invoice_no || '',
+        Comments: d.comments || ''
       }))
       const worksheet = XLSX.utils.json_to_sheet(sheetRows)
       const workbook = XLSX.utils.book_new()
@@ -309,11 +312,14 @@ export default function InventorySummaryPage() {
                     <th className="p-3">Battery Health</th>
                     <th className="p-3">Cycle Count</th>
                     <th className="p-3">Status</th>
+                    <th className="p-3">Customer</th>
+                    <th className="p-3">Invoice</th>
+                    <th className="p-3">Comments</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y">
                   {rows.length === 0 ? (
-                    <tr><td colSpan={8} className="p-6 text-center text-gray-400">
+                    <tr><td colSpan={11} className="p-6 text-center text-gray-400">
                       {loadingRows ? 'Loading...' : 'No devices match these filters.'}
                     </td></tr>
                   ) : (
@@ -331,6 +337,9 @@ export default function InventorySummaryPage() {
                             {d.is_fail ? 'Fail' : 'Pass'}
                           </span>
                         </td>
+                        <td className="p-3">{d.customer_name || '—'}</td>
+                        <td className="p-3">{d.invoice_no || '—'}</td>
+                        <td className="p-3 max-w-[220px] truncate" title={d.comments || ''}>{d.comments || '—'}</td>
                       </tr>
                     ))
                   )}

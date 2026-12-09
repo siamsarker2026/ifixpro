@@ -65,6 +65,7 @@ const sample = (over = {}) => ({
   Jailbreak: 'NA', Regioncode: 'UK and Ireland', Batteryserial: 'TESTBATT', Batteryhealth: '86',
   Designcapacity: '3092', Currentcapacity: '2374', Cyclecount: '926', Grade: '',
   TesterName: 'TEST', Time: '2024-05-01T19:22:13Z', SimLock: 'Unlocked', OEMData: 'AAAA', ...over,
+  CustomerName: 'TEST CUSTOMER', InvoiceNo: 'INV-TEST-001', Comments: 'Test push',
 })
 
 console.log(`Testing ${url.replace(/^(https?:\/\/[^/]+).*$/, '$1')} ${doWrite ? '(WRITE mode: saves one fake device)' : '(safe mode: nothing is saved)'}\n`)

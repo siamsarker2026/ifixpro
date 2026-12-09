@@ -16,7 +16,7 @@ const ALLOWED_COLUMNS = new Set([
   'firmware', 'version', 'os', 'fail', 'pass', 'wipe', 'fmi', 'jailbreak',
   'region_code', 'battery_serial', 'battery_health', 'design_capacity',
   'current_capacity', 'cycle_count', 'mdm_lock', 'grade', 'tester_name',
-  'test_time', 'sim_lock'
+  'test_time', 'sim_lock', 'customer_name', 'invoice_no', 'comments'
 ])
 
 // Only signed-in users of this app may upload. The browser sends its Supabase

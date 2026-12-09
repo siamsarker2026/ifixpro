@@ -16,6 +16,7 @@ type Device = {
   imei: string; model: string | null; gb: string | null; color: string | null; carrier: string | null
   grade: string | null; tester_name: string | null; test_time: string | null
   battery_health: string | null; fail: string | null; created_at: string; pushed_at: string
+  customer_name: string | null; invoice_no: string | null; comments: string | null
   is_new: boolean; is_test: boolean
 }
 type Data = {
@@ -100,6 +101,7 @@ export default function DrfonePushesPage() {
       'Pushed at (Dubai)': fmt(d.pushed_at), IMEI: d.imei, Model: d.model, GB: d.gb, Color: d.color,
       Carrier: d.carrier, Grade: d.grade, Tester: d.tester_name, 'Test time': fmt(d.test_time),
       'Battery %': d.battery_health, Fail: d.fail, Status: d.is_test ? 'Test' : d.is_new ? 'New' : 'Updated',
+      Customer: d.customer_name, 'Invoice No': d.invoice_no, Comments: d.comments,
     }))
     const ws = XLSX.utils.json_to_sheet(rows)
     const wb = XLSX.utils.book_new()
@@ -215,7 +217,7 @@ export default function DrfonePushesPage() {
                 ) : (
                   <table className="w-full text-sm">
                     <thead className="bg-gray-50 text-xs text-gray-500 uppercase">
-                      <tr>{['Pushed', 'IMEI', 'Model', 'GB', 'Color', 'Grade', 'Tester', 'Battery', 'Fail', 'Status'].map(h => <th key={h} className="px-3 py-2 text-left">{h}</th>)}</tr>
+                      <tr>{['Pushed', 'IMEI', 'Model', 'GB', 'Color', 'Grade', 'Tester', 'Battery', 'Fail', 'Customer', 'Invoice', 'Comments', 'Status'].map(h => <th key={h} className="px-3 py-2 text-left">{h}</th>)}</tr>
                     </thead>
                     <tbody className="divide-y">
                       {shown.map(d => {
@@ -232,6 +234,9 @@ export default function DrfonePushesPage() {
                             <td className="px-3 py-2">{d.tester_name}</td>
                             <td className="px-3 py-2">{d.battery_health ? `${d.battery_health}%` : ''}</td>
                             <td className="px-3 py-2 text-red-600 max-w-[200px] truncate" title={d.fail || ''}>{d.fail}</td>
+                            <td className="px-3 py-2">{d.customer_name || '—'}</td>
+                            <td className="px-3 py-2">{d.invoice_no || '—'}</td>
+                            <td className="px-3 py-2 max-w-[220px] truncate" title={d.comments || ''}>{d.comments || '—'}</td>
                             <td className="px-3 py-2">
                               <span className={`px-2 py-0.5 rounded text-xs font-semibold ${color}`}>{label}</span>
                             </td>
