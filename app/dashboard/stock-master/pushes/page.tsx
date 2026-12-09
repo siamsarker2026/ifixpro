@@ -19,6 +19,19 @@ type Device = {
   customer_name: string | null; invoice_no: string | null; comments: string | null
   is_new: boolean; is_test: boolean
 }
+type ExportDevice = Device & {
+  imei2: string | null; model_no: string | null; serial: string | null
+  firmware: string | null; version: string | null; os: string | null
+  pass: string | null; wipe: string | null; fmi: string | null
+  jailbreak: string | null; region_code: string | null; battery_serial: string | null
+  design_capacity: string | null; current_capacity: string | null; cycle_count: string | null
+  mdm_lock: string | null; sim_lock: string | null
+}
+type ExportLog = {
+  id: number; created_at: string; status: number; dry_run: boolean; received: number
+  inserted: number; updated: number; skipped_older: number; rejected: number
+  error: string | null; source_ip: string | null; imeis: string[]
+}
 type Data = {
   date: string; today: string; lastPushAt: string | null
   stats: { today: Summary; yesterday: Summary; week: Summary; day: Summary }
@@ -58,6 +71,12 @@ export default function DrfonePushesPage() {
   const [tab, setTab] = useState<'devices' | 'log'>('devices')
   const [station, setStation] = useState<string | null>(null)
   const [showTests, setShowTests] = useState(false)
+  const [exportFrom, setExportFrom] = useState('')
+  const [exportTo, setExportTo] = useState('')
+  const [exporting, setExporting] = useState(false)
+  const [exportCount, setExportCount] = useState(0)
+  const [exportLogCount, setExportLogCount] = useState(0)
+  const [exportError, setExportError] = useState('')
 
   // Per station counts come from the database (every device of the day)
   const stations = data?.stations || []
@@ -78,7 +97,11 @@ export default function DrfonePushesPage() {
       if (json.setupNeeded) { setSetupNeeded(json.setupNeeded); setData(null); return }
       setSetupNeeded('')
       setData(json)
-      if (!d) setDate(json.date)
+      if (!d) {
+        setDate(json.date)
+        setExportFrom(json.date)
+        setExportTo(json.date)
+      }
     } catch (e: any) {
       setError(e.message || 'Could not load')
     } finally {
@@ -88,25 +111,100 @@ export default function DrfonePushesPage() {
 
   useEffect(() => { load('') }, [load])
 
-  const pick = (d: string) => { setDate(d); setStation(null); load(d) }
+  const pick = (d: string) => {
+    setDate(d)
+    setStation(null)
+    setExportFrom(d)
+    setExportTo(d)
+    load(d)
+  }
   const shift = (days: number) => {
     const t = new Date(`${date}T00:00:00Z`).getTime() + days * 86_400_000
     pick(new Date(t).toISOString().slice(0, 10))
   }
   const yesterday = data ? new Date(new Date(`${data.today}T00:00:00Z`).getTime() - 86_400_000).toISOString().slice(0, 10) : ''
 
-  function exportExcel() {
-    if (!data) return
-    const rows = shown.map(d => ({
-      'Pushed at (Dubai)': fmt(d.pushed_at), IMEI: d.imei, Model: d.model, GB: d.gb, Color: d.color,
-      Carrier: d.carrier, Grade: d.grade, Tester: d.tester_name, 'Test time': fmt(d.test_time),
-      'Battery %': d.battery_health, Fail: d.fail, Status: d.is_test ? 'Test' : d.is_new ? 'New' : 'Updated',
-      Customer: d.customer_name, 'Invoice No': d.invoice_no, Comments: d.comments,
-    }))
-    const ws = XLSX.utils.json_to_sheet(rows)
-    const wb = XLSX.utils.book_new()
-    XLSX.utils.book_append_sheet(wb, ws, 'Pushed devices')
-    XLSX.writeFile(wb, `DrFone_pushes_${data.date}${station ? `_${station.replace(/\W+/g, '_')}` : ''}.xlsx`)
+  async function exportExcel() {
+    setExportError('')
+    if (!exportFrom || !exportTo || exportFrom > exportTo) {
+      setExportError('Choose a valid date range with From on or before To.')
+      return
+    }
+
+    setExporting(true)
+    setExportCount(0)
+    setExportLogCount(0)
+    try {
+      const devices = new Map<string, ExportDevice>()
+      const logs: ExportLog[] = []
+      let offset = 0
+      while (true) {
+        const params = new URLSearchParams({ from: exportFrom, to: exportTo, offset: String(offset) })
+        const res = await fetch(`/api/drfone/pushes/export?${params}`, { cache: 'no-store' })
+        const json = await res.json()
+        if (!res.ok) throw new Error(json.error || 'Could not load devices for export.')
+        if (!Array.isArray(json.devices) || !Array.isArray(json.logs)) {
+          throw new Error('Push log export is unavailable on the server. Deploy the latest Dr.Fone Pushes changes and try again.')
+        }
+
+        for (const device of json.devices as ExportDevice[]) {
+          if (!devices.has(device.imei)) devices.set(device.imei, device)
+        }
+        logs.push(...(json.logs as ExportLog[]))
+        setExportCount(devices.size)
+        setExportLogCount(logs.length)
+        if (json.done) break
+        if (!Number.isSafeInteger(json.nextOffset) || json.nextOffset <= offset) {
+          throw new Error('Export stopped because the server returned an invalid page.')
+        }
+        offset = json.nextOffset
+      }
+
+      const rows = [...devices.values()].map(d => ({
+        'Pushed at (Dubai)': fmt(d.pushed_at), IMEI: d.imei, 'IMEI 2': d.imei2,
+        Model: d.model, 'Model No': d.model_no, GB: d.gb, Color: d.color, Carrier: d.carrier,
+        Serial: d.serial, Firmware: d.firmware, Version: d.version, OS: d.os,
+        Fail: d.fail, Pass: d.pass, Wipe: d.wipe, FMI: d.fmi, Jailbreak: d.jailbreak,
+        'Region Code': d.region_code, 'Battery Serial': d.battery_serial,
+        'Battery Health': d.battery_health, 'Design Capacity': d.design_capacity,
+        'Current Capacity': d.current_capacity, 'Cycle Count': d.cycle_count,
+        'MDM Lock': d.mdm_lock, Grade: d.grade, Tester: d.tester_name,
+        'Test time': fmt(d.test_time), 'SIM Lock': d.sim_lock,
+        Customer: d.customer_name, 'Invoice No': d.invoice_no, Comments: d.comments,
+        Status: d.is_test ? 'Test' : d.is_new ? 'New' : 'Updated',
+      }))
+      const logRows = logs.map(log => ({
+        Time: fmt(log.created_at),
+        Result: log.status === 200 ? (log.dry_run ? 'Dry run' : 'OK') : `Failed ${log.status}`,
+        Status: log.status,
+        'Dry run': log.dry_run ? 'Yes' : 'No',
+        Received: log.received,
+        Inserted: log.inserted,
+        Updated: log.updated,
+        'Older skipped': log.skipped_older,
+        Rejected: log.rejected,
+        'From IP': log.source_ip || '',
+        Note: log.error || '',
+        IMEIs: (log.imeis || []).join(', '),
+      }))
+      if (rows.length === 0 && logRows.length === 0) {
+        throw new Error('No push logs found in the selected date range.')
+      }
+      if (logRows.length === 0) {
+        throw new Error('No push-call log details were returned. Deploy the latest export API and try again.')
+      }
+
+      const ws = XLSX.utils.json_to_sheet(rows)
+      const wb = XLSX.utils.book_new()
+      XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(logRows), 'Push log')
+      XLSX.utils.book_append_sheet(wb, ws, 'Pushed devices')
+      const suffix = exportFrom === exportTo ? exportFrom : `${exportFrom}_to_${exportTo}`
+      XLSX.writeFile(wb, `DrFone_pushes_${suffix}.xlsx`)
+    } catch (e: unknown) {
+      setExportError(e instanceof Error ? e.message : 'Could not export devices.')
+    } finally {
+      setExporting(false)
+    }
   }
 
   return (
@@ -200,13 +298,24 @@ export default function DrfonePushesPage() {
                   <button onClick={() => setTab('devices')} className={`px-3 py-1.5 ${tab === 'devices' ? 'bg-slate-900 text-white' : ''}`}>Devices</button>
                   <button onClick={() => setTab('log')} className={`px-3 py-1.5 ${tab === 'log' ? 'bg-slate-900 text-white' : ''}`}>Push log</button>
                 </div>
-                <button onClick={exportExcel} disabled={!shown.length} className="px-3 py-1.5 bg-green-600 text-white rounded text-xs font-bold disabled:opacity-40">Export Excel</button>
+                <label className="flex items-center gap-1 text-xs text-gray-600">
+                  From <input type="date" value={exportFrom} max={data.today} onChange={e => setExportFrom(e.target.value)} className="border rounded px-1.5 py-1" />
+                </label>
+                <label className="flex items-center gap-1 text-xs text-gray-600">
+                  To <input type="date" value={exportTo} max={data.today} onChange={e => setExportTo(e.target.value)} className="border rounded px-1.5 py-1" />
+                </label>
+                <button onClick={exportExcel} disabled={exporting || !exportFrom || !exportTo} className="px-3 py-1.5 bg-green-600 text-white rounded text-xs font-bold disabled:opacity-40">
+                  {exporting
+                    ? `Exporting... ${exportCount.toLocaleString()} devices · ${exportLogCount.toLocaleString()} calls`
+                    : 'Export full range'}
+                </button>
                 <button onClick={() => load(date)} className="px-3 py-1.5 border rounded text-xs font-bold hover:bg-gray-50">↻ Refresh</button>
               </div>
             </div>
 
+            {exportError && <p className="px-4 py-2 text-sm text-red-700 bg-red-50 border-b">{exportError}</p>}
             <p className="px-4 py-2 text-xs text-gray-500 border-b">
-              Showing the latest {tab === 'devices' ? `${data.latest.length} devices` : `${data.logs.length} push calls`} of the day{station ? ' (this station only)' : ''}. Counts above include everything.
+              Showing the latest {tab === 'devices' ? `${data.latest.length} devices` : `${data.logs.length} push calls`} of the day{station ? ' (this station only)' : ''}. Counts above include everything. Export includes every unique device and every push call in the selected date range.
             </p>
             <div className="overflow-x-auto">
               {loading ? (

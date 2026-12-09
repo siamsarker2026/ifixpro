@@ -3,6 +3,7 @@
 import { useState, useEffect, useMemo, useCallback } from 'react'
 import { supabase } from '@/lib/supabase'
 import { playSuccess, playError } from '@/lib/sounds'
+import * as XLSX from 'xlsx'
 
 // ---------------------------------------------------------------------------
 // Parts Inventory
@@ -21,6 +22,20 @@ interface Model { id: string; name: string; sort_order: number }
 interface PartType { id: string; name: string; category: string; sort_order: number; has_colours?: boolean }
 interface Supplier { id: string; name: string }
 interface StockCell { qty: number; min: number }
+interface PurchaseMovement {
+  id: string
+  movement_date: string
+  model_id: string
+  type_id: string
+  qty_change: number
+  unit_cost: number | null
+  supplier_id: string | null
+  reference: string | null
+  note: string | null
+  performed_by: string | null
+  created_at: string
+  colour?: string | null
+}
 
 const PAGE_CHUNK = 1000
 
@@ -71,6 +86,11 @@ export default function PartsInventoryPage() {
 
   const [purchases, setPurchases] = useState<any[]>([])
   const [returns, setReturns] = useState<any[]>([])
+  const [purchaseExportFrom, setPurchaseExportFrom] = useState(dubaiToday())
+  const [purchaseExportTo, setPurchaseExportTo] = useState(dubaiToday())
+  const [purchaseExporting, setPurchaseExporting] = useState(false)
+  const [purchaseExportProgress, setPurchaseExportProgress] = useState(0)
+  const [purchaseExportError, setPurchaseExportError] = useState('')
 
   // Stock tab
   const [search, setSearch] = useState('')
@@ -396,6 +416,82 @@ export default function PartsInventoryPage() {
       await loadPurchases()
       flash(`Added ${qty} - ${cellLabel(pModel, pType, pColour.trim())}.`)
       setPQty(''); setPCost(''); setPRef(''); setPNote(''); setNewSupplier('')
+    }
+  }
+
+  async function exportPurchases() {
+    setPurchaseExportError('')
+    if (!purchaseExportFrom || !purchaseExportTo || purchaseExportFrom > purchaseExportTo) {
+      setPurchaseExportError('Choose a valid date range with From on or before To.')
+      return
+    }
+
+    setPurchaseExporting(true)
+    setPurchaseExportProgress(0)
+    try {
+      const [modelsResult, typesResult, suppliersResult] = await Promise.all([
+        supabase.from('parts_models').select('id, name'),
+        supabase.from('parts_types').select('id, name'),
+        supabase.from('parts_suppliers').select('id, name'),
+      ])
+      const lookupError = modelsResult.error || typesResult.error || suppliersResult.error
+      if (lookupError) throw new Error(lookupError.message)
+
+      const modelNames = new Map((modelsResult.data || []).map(row => [row.id, row.name]))
+      const typeNames = new Map((typesResult.data || []).map(row => [row.id, row.name]))
+      const supplierNames = new Map((suppliersResult.data || []).map(row => [row.id, row.name]))
+      const rows: PurchaseMovement[] = []
+
+      for (let offset = 0; ; offset += PAGE_CHUNK) {
+        const { data, error } = await supabase
+          .from('parts_movements')
+          .select('*')
+          .eq('movement_type', 'purchase')
+          .gte('movement_date', purchaseExportFrom)
+          .lte('movement_date', purchaseExportTo)
+          .order('movement_date', { ascending: false })
+          .order('created_at', { ascending: false })
+          .order('id', { ascending: false })
+          .range(offset, offset + PAGE_CHUNK - 1)
+
+        if (error) throw new Error(error.message)
+        const batch = data || []
+        rows.push(...batch)
+        setPurchaseExportProgress(rows.length)
+        if (batch.length < PAGE_CHUNK) break
+      }
+
+      if (rows.length === 0) throw new Error('No purchases found in the selected date range.')
+
+      const sheetRows = rows.map(row => ({
+        'Purchase Date': row.movement_date,
+        Model: modelNames.get(row.model_id) || modelName.get(row.model_id) || row.model_id,
+        Part: typeNames.get(row.type_id) || typeName.get(row.type_id) || row.type_id,
+        Colour: row.colour || '',
+        Quantity: row.qty_change,
+        'Unit Cost': row.unit_cost ?? '',
+        'Total Cost': row.unit_cost == null ? '' : Number(row.unit_cost) * row.qty_change,
+        Supplier: row.supplier_id
+          ? supplierNames.get(row.supplier_id) || supplierName.get(row.supplier_id) || row.supplier_id
+          : '',
+        'Invoice / Bill No.': row.reference || '',
+        Note: row.note || '',
+        'Purchased By': row.performed_by
+          ? userNames.get(row.performed_by) || row.performed_by
+          : '',
+        'Logged At (Dubai)': row.created_at
+          ? new Date(row.created_at).toLocaleString('en-GB', { timeZone: 'Asia/Dubai' })
+          : '',
+        'Movement ID': row.id,
+      }))
+      const worksheet = XLSX.utils.json_to_sheet(sheetRows)
+      const workbook = XLSX.utils.book_new()
+      XLSX.utils.book_append_sheet(workbook, worksheet, 'Purchase log')
+      XLSX.writeFile(workbook, `Parts_Purchases_${purchaseExportFrom}_to_${purchaseExportTo}.xlsx`)
+    } catch (error: unknown) {
+      setPurchaseExportError(error instanceof Error ? error.message : 'Could not export purchase logs.')
+    } finally {
+      setPurchaseExporting(false)
     }
   }
 
@@ -744,7 +840,28 @@ export default function PartsInventoryPage() {
           </form>
 
           <div className="bg-white rounded-lg shadow-sm border p-5">
-            <h3 className="font-semibold text-gray-800 mb-3">Recent purchases <span className="text-xs font-normal text-gray-500">(latest 50)</span></h3>
+            <div className="flex flex-wrap justify-between items-end gap-3 mb-3">
+              <h3 className="font-semibold text-gray-800">Recent purchases <span className="text-xs font-normal text-gray-500">(latest 50)</span></h3>
+              <div className="flex flex-wrap items-end gap-2">
+                <Field label="From">
+                  <input type="date" value={purchaseExportFrom} onChange={e => setPurchaseExportFrom(e.target.value)} className={inputCls} />
+                </Field>
+                <Field label="To">
+                  <input type="date" value={purchaseExportTo} onChange={e => setPurchaseExportTo(e.target.value)} className={inputCls} />
+                </Field>
+                <button
+                  type="button"
+                  onClick={exportPurchases}
+                  disabled={purchaseExporting || !purchaseExportFrom || !purchaseExportTo}
+                  className="bg-emerald-700 hover:bg-emerald-800 text-white px-3 py-2 rounded-lg text-sm font-medium disabled:opacity-40 cursor-pointer"
+                >
+                  {purchaseExporting ? `Exporting ${purchaseExportProgress.toLocaleString()}...` : 'Export Excel'}
+                </button>
+              </div>
+            </div>
+            {purchaseExportError && (
+              <p className="mb-3 text-sm text-red-700 bg-red-50 border border-red-200 rounded-lg p-2">{purchaseExportError}</p>
+            )}
             {purchases.length === 0 ? (
               <p className="text-sm text-gray-400 text-center p-6">No purchases recorded yet.</p>
             ) : (
