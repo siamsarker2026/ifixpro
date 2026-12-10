@@ -151,6 +151,7 @@ export default function RepairRequestPage() {
     } else {
       setSelectedServices([...selectedServices, srv])
     }
+    setServiceSearch('')
   }
 
   async function handleScanSubmit(e: React.FormEvent) {

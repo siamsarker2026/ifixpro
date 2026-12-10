@@ -3,6 +3,8 @@
 import { useState, useEffect, useMemo } from 'react'
 import { supabase } from '@/lib/supabase'
 import * as XLSX from 'xlsx'
+import jsPDF from 'jspdf'
+import autoTable, { type CellHookData } from 'jspdf-autotable'
 
 // Asia/Dubai is a fixed UTC+4 offset (no DST), same approach as the
 // Repair Request Lists page, so "a day" means the same thing on both pages.
@@ -316,6 +318,61 @@ export default function DailyWorkEfficiencyPage() {
     XLSX.writeFile(wb, `Daily_Work_Efficiency_${selectedDate}.xlsx`)
   }
 
+  function exportToPdf() {
+    const doc = new jsPDF({ orientation: 'landscape', unit: 'mm', format: 'a4' })
+    const names = pivot.cols.map(c => c.name)
+    const rows: (string | number)[][] = pivot.rows.map(row => [
+      row.label,
+      ...pivot.cols.map(c => row.perTech.get(c.id) || ''),
+      row.total,
+    ])
+
+    rows.push(
+      ['Grand Total of repaired qty', ...pivot.cols.map(c => pivot.outputByTech.get(c.id) || 0), pivot.totalOutput],
+      ['Pending', ...pivot.cols.map(c => pivot.pendingByTech.get(c.id) || 0), pivot.totalPending],
+      ['Rejected (not counted)', ...pivot.cols.map(c => pivot.rejectedByTech.get(c.id) || 0), pivot.totalRejected],
+      ['Other work', ...pivot.cols.map(c => otherWork[c.id] || ''), ''],
+      ['Auto efficiency', ...pivot.cols.map(c => {
+        const auto = pivot.autoPct(c.id)
+        const missing = pivot.uncoveredByTech.get(c.id) || 0
+        return auto === null ? (missing ? `${missing} pcs no target` : '') : `${auto}%${missing ? ` (${missing} no target)` : ''}`
+      }), ''],
+      ['Efficiency', ...pivot.cols.map(c => {
+        const rec = efficiencyRecs[c.id]
+        if (rec) return manualToText(rec)
+        const auto = pivot.autoPct(c.id)
+        return auto === null ? '' : `${auto}% (auto)`
+      }), '']
+    )
+
+    doc.setFontSize(16)
+    doc.text('Daily Work Efficiency', 14, 14)
+    doc.setFontSize(10)
+    doc.text(`Date: ${selectedDate} (Dubai time)`, 14, 21)
+    autoTable(doc, {
+      startY: 27,
+      head: [['Job work', ...names, 'Grand Total']],
+      body: rows,
+      styles: { fontSize: 8, cellPadding: 2, overflow: 'linebreak' },
+      headStyles: { fillColor: [15, 23, 42] },
+      columnStyles: { 0: { cellWidth: 55, halign: 'left' } },
+      didParseCell: (cell: CellHookData) => {
+        if (cell.section !== 'body') return
+        const summaryStart = pivot.rows.length
+        if (cell.row.index >= summaryStart) {
+          cell.cell.styles.fillColor = [241, 245, 249]
+          cell.cell.styles.fontStyle = cell.row.index === summaryStart || cell.row.index === summaryStart + 1
+            ? 'bold'
+            : 'normal'
+        }
+        if (cell.column.index > 0) cell.cell.styles.halign = 'center'
+      },
+      margin: { left: 14, right: 14, bottom: 12 },
+    })
+
+    doc.save(`Daily_Work_Efficiency_${selectedDate}.pdf`)
+  }
+
   if (initialLoading) {
     return <div className="max-w-7xl mx-auto p-6 text-center text-sm text-gray-500">Loading Daily Work Efficiency...</div>
   }
@@ -339,6 +396,13 @@ export default function DailyWorkEfficiencyPage() {
             className="px-3 py-2 text-xs font-bold bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg shadow cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
           >
             Export Excel
+          </button>
+          <button
+            onClick={exportToPdf}
+            disabled={colCount === 0 || loading}
+            className="px-3 py-2 text-xs font-bold bg-rose-600 hover:bg-rose-700 text-white rounded-lg shadow cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+          >
+            Export PDF
           </button>
           <div className="flex items-center gap-2 border-l pl-3">
             <label className="text-xs font-bold text-gray-700">Date:</label>

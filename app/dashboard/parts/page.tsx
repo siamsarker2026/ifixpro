@@ -109,6 +109,9 @@ export default function PartsInventoryPage() {
   // Purchase form
   const [pModel, setPModel] = useState('')
   const [pType, setPType] = useState('')
+  const [purchaseModelSearch, setPurchaseModelSearch] = useState('')
+  const [purchasePartSearch, setPurchasePartSearch] = useState('')
+  const [purchaseDropdownOpen, setPurchaseDropdownOpen] = useState<'model' | 'part' | null>(null)
   const [pQty, setPQty] = useState('')
   const [pCost, setPCost] = useState('')
   const [pSupplier, setPSupplier] = useState('')
@@ -230,6 +233,22 @@ export default function PartsInventoryPage() {
   const typeName = useMemo(() => new Map(types.map(t => [t.id, t.name])), [types])
   const supplierName = useMemo(() => new Map(suppliers.map(s => [s.id, s.name])), [suppliers])
   const categories = useMemo(() => Array.from(new Set(types.map(t => t.category))), [types])
+  const purchaseModels = useMemo(() => {
+    const query = purchaseModelSearch.trim().toLowerCase()
+    const filtered = models.filter(model => model.name.toLowerCase().includes(query))
+    const selectedModel = models.find(model => model.id === pModel)
+    return selectedModel && !filtered.some(model => model.id === selectedModel.id)
+      ? [selectedModel, ...filtered]
+      : filtered
+  }, [models, pModel, purchaseModelSearch])
+  const purchaseTypes = useMemo(() => {
+    const query = purchasePartSearch.trim().toLowerCase()
+    const filtered = types.filter(type => type.name.toLowerCase().includes(query))
+    const selectedType = types.find(type => type.id === pType)
+    return selectedType && !filtered.some(type => type.id === selectedType.id)
+      ? [selectedType, ...filtered]
+      : filtered
+  }, [types, pType, purchasePartSearch])
   const isColourPart = useCallback(
     (typeId: string) => colourReady && !!types.find(t => t.id === typeId)?.has_colours,
     [colourReady, types]
@@ -476,7 +495,7 @@ export default function PartsInventoryPage() {
           : '',
         'Invoice / Bill No.': row.reference || '',
         Note: row.note || '',
-        'Purchased By': row.performed_by
+        'Logged By': row.performed_by
           ? userNames.get(row.performed_by) || row.performed_by
           : '',
         'Logged At (Dubai)': row.created_at
@@ -779,22 +798,115 @@ export default function PartsInventoryPage() {
           <form onSubmit={handlePurchaseSubmit} className="bg-white rounded-lg shadow-sm border p-5 space-y-4">
             <h3 className="font-semibold text-gray-800">Record a purchase <span className="text-xs font-normal text-gray-500">- adds the quantity to stock automatically</span></h3>
             <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-              <Field label="Model">
-                <select value={pModel} onChange={e => setPModel(e.target.value)} className={inputCls}>
-                  <option value="">-- Choose model --</option>
-                  {models.map(m => <option key={m.id} value={m.id}>{m.name}</option>)}
-                </select>
-              </Field>
-              <Field label="Part">
-                <select value={pType} onChange={e => setPType(e.target.value)} className={inputCls}>
-                  <option value="">-- Choose part --</option>
-                  {categories.map(c => (
-                    <optgroup key={c} label={c}>
-                      {types.filter(t => t.category === c).map(t => <option key={t.id} value={t.id}>{t.name}</option>)}
-                    </optgroup>
-                  ))}
-                </select>
-              </Field>
+              <div>
+                <span className="block text-xs font-medium text-gray-600 mb-1">Model</span>
+                <div className="relative">
+                  <div
+                    className="w-full bg-white text-gray-900 border border-gray-300 p-2.5 rounded-lg flex items-center justify-between focus-within:ring-2 focus-within:ring-slate-900"
+                    onClick={() => setPurchaseDropdownOpen('model')}
+                  >
+                    <input
+                      type="text"
+                      value={purchaseDropdownOpen === 'model' ? purchaseModelSearch : modelName.get(pModel) || ''}
+                      onFocus={() => {
+                        setPurchaseModelSearch('')
+                        setPurchaseDropdownOpen('model')
+                      }}
+                      onChange={e => {
+                        setPurchaseModelSearch(e.target.value)
+                        setPurchaseDropdownOpen('model')
+                      }}
+                      className="w-full bg-transparent text-gray-900 placeholder:text-gray-400 outline-none"
+                      placeholder="Search or choose a model..."
+                    />
+                    <span className="text-gray-400 text-xs">▼</span>
+                  </div>
+                  {purchaseDropdownOpen === 'model' && (
+                    <>
+                      <div className="fixed inset-0 z-10" onClick={() => setPurchaseDropdownOpen(null)} />
+                      <div className="absolute z-20 mt-1 w-full bg-white border border-gray-200 rounded-lg shadow-lg max-h-60 overflow-y-auto">
+                        {purchaseModels.length === 0 ? (
+                          <div className="p-3 text-sm text-gray-500">No models found</div>
+                        ) : purchaseModels.map(model => (
+                          <button
+                            type="button"
+                            key={model.id}
+                            onClick={() => {
+                              setPModel(model.id)
+                              setPurchaseModelSearch('')
+                              setPurchaseDropdownOpen(null)
+                            }}
+                            className={`p-3 cursor-pointer text-sm border-b last:border-none ${
+                              pModel === model.id ? 'bg-slate-100 text-slate-900 font-medium' : 'hover:bg-slate-50 text-gray-800'
+                            } block w-full text-left`}
+                          >
+                            {model.name}
+                          </button>
+                        ))}
+                      </div>
+                    </>
+                  )}
+                </div>
+              </div>
+              <div>
+                <span className="block text-xs font-medium text-gray-600 mb-1">Part</span>
+                <div className="relative">
+                  <div
+                    className="w-full bg-white text-gray-900 border border-gray-300 p-2.5 rounded-lg flex items-center justify-between focus-within:ring-2 focus-within:ring-slate-900"
+                    onClick={() => setPurchaseDropdownOpen('part')}
+                  >
+                    <input
+                      type="text"
+                      value={purchaseDropdownOpen === 'part' ? purchasePartSearch : typeName.get(pType) || ''}
+                      onFocus={() => {
+                        setPurchasePartSearch('')
+                        setPurchaseDropdownOpen('part')
+                      }}
+                      onChange={e => {
+                        setPurchasePartSearch(e.target.value)
+                        setPurchaseDropdownOpen('part')
+                      }}
+                      className="w-full bg-transparent text-gray-900 placeholder:text-gray-400 outline-none"
+                      placeholder="Search or choose a part..."
+                    />
+                    <span className="text-gray-400 text-xs">▼</span>
+                  </div>
+                  {purchaseDropdownOpen === 'part' && (
+                    <>
+                      <div className="fixed inset-0 z-10" onClick={() => setPurchaseDropdownOpen(null)} />
+                      <div className="absolute z-20 mt-1 w-full bg-white border border-gray-200 rounded-lg shadow-lg max-h-60 overflow-y-auto">
+                        {purchaseTypes.length === 0 ? (
+                          <div className="p-3 text-sm text-gray-500">No parts found</div>
+                        ) : categories.map(category => {
+                          const categoryTypes = purchaseTypes.filter(type => type.category === category)
+                          if (categoryTypes.length === 0) return null
+                          return (
+                            <div key={category}>
+                              <div className="px-3 py-1.5 bg-gray-50 text-[11px] font-semibold uppercase text-gray-500">{category}</div>
+                              {categoryTypes.map(type => (
+                                <button
+                                  type="button"
+                                  key={type.id}
+                                  onClick={() => {
+                                    setPType(type.id)
+                                    setPurchasePartSearch('')
+                                    setPurchaseDropdownOpen(null)
+                                  }}
+                                  className={`p-3 cursor-pointer text-sm border-b last:border-none ${
+                                    pType === type.id ? 'bg-slate-100 text-slate-900 font-medium' : 'hover:bg-slate-50 text-gray-800'
+                                  } block w-full text-left`}
+                                >
+                                  {type.name}
+                                </button>
+                              ))}
+                            </div>
+                          )
+                        })}
+                      </div>
+                    </>
+                  )}
+                </div>
+              </div>
               {isColourPart(pType) && (
                 <Field label="Colour">
                   <input
@@ -871,7 +983,7 @@ export default function PartsInventoryPage() {
                     <tr>
                       <th className="p-2.5">Date</th><th className="p-2.5">Model</th><th className="p-2.5">Part</th>
                       <th className="p-2.5">Qty</th><th className="p-2.5">Price</th><th className="p-2.5">Total</th>
-                      <th className="p-2.5">Supplier</th><th className="p-2.5">Invoice</th><th className="p-2.5">By</th>
+                      <th className="p-2.5">Supplier</th><th className="p-2.5">Invoice</th><th className="p-2.5">Logged By</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y">
