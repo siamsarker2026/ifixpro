@@ -57,7 +57,7 @@ export function normalizeRecord(raw: unknown): { row?: DeviceRow; error?: string
   // Dr.Fone's field names are not consistently cased, so compare in lower case.
   const lower = new Map<string, unknown>()
   for (const [key, value] of Object.entries(raw as Record<string, unknown>)) {
-    const k = key.toLowerCase()
+    const k = key.toLowerCase().replace(/[\s_-]/g, '')
     if (!lower.has(k) || (lower.get(k) === '' && value !== '')) lower.set(k, value)
   }
 

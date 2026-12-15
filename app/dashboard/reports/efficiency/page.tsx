@@ -321,6 +321,18 @@ export default function DailyWorkEfficiencyPage() {
   function exportToPdf() {
     const doc = new jsPDF({ orientation: 'landscape', unit: 'mm', format: 'a4' })
     const names = pivot.cols.map(c => c.name)
+    const pageContentWidth = doc.internal.pageSize.getWidth() - 28
+    const labelWidth = 58
+    const totalWidth = 22
+    const technicianWidth = Math.max(20, (pageContentWidth - labelWidth - totalWidth) / Math.max(names.length, 1))
+    const columnStyles: Record<number, { cellWidth: number; halign: 'left' | 'center' }> = {
+      0: { cellWidth: labelWidth, halign: 'left' },
+      [names.length + 1]: { cellWidth: totalWidth, halign: 'center' },
+    }
+    names.forEach((_, index) => {
+      columnStyles[index + 1] = { cellWidth: technicianWidth, halign: 'center' }
+    })
+    const tableWidth = labelWidth + totalWidth + technicianWidth * names.length
     const rows: (string | number)[][] = pivot.rows.map(row => [
       row.label,
       ...pivot.cols.map(c => row.perTech.get(c.id) || ''),
@@ -353,9 +365,13 @@ export default function DailyWorkEfficiencyPage() {
       startY: 27,
       head: [['Job work', ...names, 'Grand Total']],
       body: rows,
-      styles: { fontSize: 8, cellPadding: 2, overflow: 'linebreak' },
-      headStyles: { fillColor: [15, 23, 42] },
-      columnStyles: { 0: { cellWidth: 55, halign: 'left' } },
+      styles: { fontSize: 8, cellPadding: 2, overflow: 'linebreak', valign: 'middle' },
+      headStyles: { fillColor: [15, 23, 42], halign: 'center', valign: 'middle' },
+      columnStyles,
+      tableWidth,
+      horizontalPageBreak: tableWidth > pageContentWidth,
+      horizontalPageBreakRepeat: tableWidth > pageContentWidth ? [0] : undefined,
+      horizontalPageBreakBehaviour: 'afterAllRows',
       didParseCell: (cell: CellHookData) => {
         if (cell.section !== 'body') return
         const summaryStart = pivot.rows.length
@@ -365,7 +381,7 @@ export default function DailyWorkEfficiencyPage() {
             ? 'bold'
             : 'normal'
         }
-        if (cell.column.index > 0) cell.cell.styles.halign = 'center'
+        cell.cell.styles.halign = cell.column.index === 0 ? 'left' : 'center'
       },
       margin: { left: 14, right: 14, bottom: 12 },
     })

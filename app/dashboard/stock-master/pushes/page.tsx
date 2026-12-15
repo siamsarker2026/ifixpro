@@ -44,6 +44,8 @@ const fmt = (iso: string | null) =>
 const time = (iso: string) =>
   new Date(iso).toLocaleTimeString('en-GB', { timeZone: 'Asia/Dubai', hour: '2-digit', minute: '2-digit', second: '2-digit' })
 
+const REFRESH_INTERVAL_MS = 30_000
+
 function Stat({ label, s, active, onClick }: { label: string; s: Summary; active?: boolean; onClick?: () => void }) {
   return (
     <button
@@ -87,12 +89,11 @@ export default function DrfonePushesPage() {
     (!station || (d.tester_name?.trim() || '(no tester name)') === station)
   )
 
-  const load = useCallback(async (d: string) => {
-    setLoading(true)
-    setError('')
+  const load = useCallback(async (d: string, background = false) => {
     try {
       const res = await fetch(`/api/drfone/pushes${d ? `?date=${d}` : ''}`, { cache: 'no-store' })
       const json = await res.json()
+      setError('')
       if (!res.ok) throw new Error(json.error || 'Could not load')
       if (json.setupNeeded) { setSetupNeeded(json.setupNeeded); setData(null); return }
       setSetupNeeded('')
@@ -102,20 +103,32 @@ export default function DrfonePushesPage() {
         setExportFrom(json.date)
         setExportTo(json.date)
       }
-    } catch (e: any) {
-      setError(e.message || 'Could not load')
+    } catch (e: unknown) {
+      setError(e instanceof Error ? e.message : 'Could not load')
     } finally {
-      setLoading(false)
+      if (!background) setLoading(false)
     }
   }, [])
 
-  useEffect(() => { load('') }, [load])
+  useEffect(() => {
+    const timeout = window.setTimeout(() => { void load('') }, 0)
+    return () => window.clearTimeout(timeout)
+  }, [load])
+
+  useEffect(() => {
+    if (!data) return
+    const interval = window.setInterval(() => {
+      if (document.visibilityState === 'visible') void load(date, true)
+    }, REFRESH_INTERVAL_MS)
+    return () => window.clearInterval(interval)
+  }, [data, date, load])
 
   const pick = (d: string) => {
     setDate(d)
     setStation(null)
     setExportFrom(d)
     setExportTo(d)
+    setLoading(true)
     load(d)
   }
   const shift = (days: number) => {
@@ -309,7 +322,8 @@ export default function DrfonePushesPage() {
                     ? `Exporting... ${exportCount.toLocaleString()} devices · ${exportLogCount.toLocaleString()} calls`
                     : 'Export full range'}
                 </button>
-                <button onClick={() => load(date)} className="px-3 py-1.5 border rounded text-xs font-bold hover:bg-gray-50">↻ Refresh</button>
+                <span className="self-center text-xs text-gray-500">Auto-refreshes every 30 seconds</span>
+                <button onClick={() => { setLoading(true); load(date) }} className="px-3 py-1.5 border rounded text-xs font-bold hover:bg-gray-50">↻ Refresh</button>
               </div>
             </div>
 
