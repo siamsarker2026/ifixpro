@@ -32,6 +32,8 @@ export const FIELD_MAP: Record<string, string> = {
   testername: 'tester_name',
   time: 'test_time',
   simlock: 'sim_lock',
+  transactionno: 'invoice_no',
+  description: 'comments',
   customername: 'customer_name',
   invoiceno: 'invoice_no',
   comments: 'comments',

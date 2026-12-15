@@ -65,7 +65,7 @@ const sample = (over = {}) => ({
   Jailbreak: 'NA', Regioncode: 'UK and Ireland', Batteryserial: 'TESTBATT', Batteryhealth: '86',
   Designcapacity: '3092', Currentcapacity: '2374', Cyclecount: '926', Grade: '',
   TesterName: 'TEST', Time: '2024-05-01T19:22:13Z', SimLock: 'Unlocked', OEMData: 'AAAA', ...over,
-  CustomerName: 'TEST CUSTOMER', InvoiceNo: 'INV-TEST-001', Comments: 'Test push',
+  CustomerName: 'TEST CUSTOMER', Transactionno: 'INV-TEST-001', Description: 'Test push',
 })
 
 console.log(`Testing ${url.replace(/^(https?:\/\/[^/]+).*$/, '$1')} ${doWrite ? '(WRITE mode: saves one fake device)' : '(safe mode: nothing is saved)'}\n`)
@@ -137,6 +137,7 @@ if (doWrite) {
   console.log(`
 Now open your Master Supabase project -> Table Editor -> device_master and look for IMEI 999999999999999.
 It should show model "TEST - DELETE ME", fail empty, test_time 2024-08-01...
+It should also show customer_name "TEST CUSTOMER", invoice_no "INV-TEST-001", and comments "Test push".
 Then DELETE the test row in the Master project's SQL Editor:
 
     delete from device_master where imei = '999999999999999';

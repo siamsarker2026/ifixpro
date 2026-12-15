@@ -29,8 +29,8 @@
       "Time": "2026-10-02T11:35:00+04:00",
       "SimLock": "Unlocked",
       "CustomerName": "Ahmed Ali",
-      "InvoiceNo": "INV-2026-001",
-      "Comments": "Screen protector applied"
+      "Transactionno": "INV-2026-001",
+      "Description": "Screen protector applied"
     },
     {
       "Imei": "350000000000027",
