@@ -149,7 +149,9 @@ export async function POST(request: Request) {
     const existingByImei = new Map<string, Record<string, any>>()
     for (let i = 0; i < candidates.length; i += LOOKUP_BATCH) {
       const chunk = candidates.slice(i, i + LOOKUP_BATCH).map(r => r.imei as string)
-      const { data, error } = await db.from('device_master').select('*').in('imei', chunk)
+      const { data, error } = await db.from('device_master')
+        .select('imei,test_time,mdm_lock,grade')
+        .in('imei', chunk)
       if (error) {
         console.error('drfone push: lookup failed', error.message)
         return reply(request, { success: false, error: 'Database error' }, 500)

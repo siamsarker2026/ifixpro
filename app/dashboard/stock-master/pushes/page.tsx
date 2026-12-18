@@ -7,11 +7,6 @@ import * as XLSX from 'xlsx'
 // Dr.Fone Pushes: what Dr.Fone sent to /api/drfone/push, per Dubai day.
 
 type Summary = { devices: number; tests: number; calls: number; failed: number }
-type Log = {
-  id: number; created_at: string; status: number; dry_run: boolean; received: number
-  inserted: number; updated: number; skipped_older: number; rejected: number
-  error: string | null; source_ip: string | null
-}
 type Device = {
   imei: string; model: string | null; gb: string | null; color: string | null; carrier: string | null
   grade: string | null; tester_name: string | null; test_time: string | null
@@ -27,15 +22,10 @@ type ExportDevice = Device & {
   design_capacity: string | null; current_capacity: string | null; cycle_count: string | null
   mdm_lock: string | null; sim_lock: string | null
 }
-type ExportLog = {
-  id: number; created_at: string; status: number; dry_run: boolean; received: number
-  inserted: number; updated: number; skipped_older: number; rejected: number
-  error: string | null; source_ip: string | null; imeis: string[]
-}
 type Data = {
   date: string; today: string; lastPushAt: string | null
   stats: { today: Summary; yesterday: Summary; week: Summary; day: Summary }
-  logs: Log[]; latest: Device[]; logLimit: number
+  latest: Device[]
   stations: { name: string; total: number; added: number; updated: number; failed: number; grades: Record<string, number> }[]
 }
 
@@ -70,14 +60,12 @@ export default function DrfonePushesPage() {
   const [setupNeeded, setSetupNeeded] = useState<'' | 'log' | 'stats'>('')
   const [error, setError] = useState('')
   const [loading, setLoading] = useState(true)
-  const [tab, setTab] = useState<'devices' | 'log'>('devices')
   const [station, setStation] = useState<string | null>(null)
   const [showTests, setShowTests] = useState(false)
   const [exportFrom, setExportFrom] = useState('')
   const [exportTo, setExportTo] = useState('')
   const [exporting, setExporting] = useState(false)
   const [exportCount, setExportCount] = useState(0)
-  const [exportLogCount, setExportLogCount] = useState(0)
   const [exportError, setExportError] = useState('')
 
   // Per station counts come from the database (every device of the day)
@@ -146,26 +134,22 @@ export default function DrfonePushesPage() {
 
     setExporting(true)
     setExportCount(0)
-    setExportLogCount(0)
     try {
       const devices = new Map<string, ExportDevice>()
-      const logs: ExportLog[] = []
       let offset = 0
       while (true) {
         const params = new URLSearchParams({ from: exportFrom, to: exportTo, offset: String(offset) })
         const res = await fetch(`/api/drfone/pushes/export?${params}`, { cache: 'no-store' })
         const json = await res.json()
         if (!res.ok) throw new Error(json.error || 'Could not load devices for export.')
-        if (!Array.isArray(json.devices) || !Array.isArray(json.logs)) {
-          throw new Error('Push log export is unavailable on the server. Deploy the latest Dr.Fone Pushes changes and try again.')
+        if (!Array.isArray(json.devices)) {
+          throw new Error('Device export is unavailable on the server. Deploy the latest Dr.Fone Pushes changes and try again.')
         }
 
         for (const device of json.devices as ExportDevice[]) {
           if (!devices.has(device.imei)) devices.set(device.imei, device)
         }
-        logs.push(...(json.logs as ExportLog[]))
         setExportCount(devices.size)
-        setExportLogCount(logs.length)
         if (json.done) break
         if (!Number.isSafeInteger(json.nextOffset) || json.nextOffset <= offset) {
           throw new Error('Export stopped because the server returned an invalid page.')
@@ -186,30 +170,12 @@ export default function DrfonePushesPage() {
         Customer: d.customer_name, 'Invoice No': d.invoice_no, Comments: d.comments,
         Status: d.is_test ? 'Test' : d.is_new ? 'New' : 'Updated',
       }))
-      const logRows = logs.map(log => ({
-        Time: fmt(log.created_at),
-        Result: log.status === 200 ? (log.dry_run ? 'Dry run' : 'OK') : `Failed ${log.status}`,
-        Status: log.status,
-        'Dry run': log.dry_run ? 'Yes' : 'No',
-        Received: log.received,
-        Inserted: log.inserted,
-        Updated: log.updated,
-        'Older skipped': log.skipped_older,
-        Rejected: log.rejected,
-        'From IP': log.source_ip || '',
-        Note: log.error || '',
-        IMEIs: (log.imeis || []).join(', '),
-      }))
-      if (rows.length === 0 && logRows.length === 0) {
-        throw new Error('No push logs found in the selected date range.')
-      }
-      if (logRows.length === 0) {
-        throw new Error('No push-call log details were returned. Deploy the latest export API and try again.')
+      if (rows.length === 0) {
+        throw new Error('No pushed devices found in the selected date range.')
       }
 
       const ws = XLSX.utils.json_to_sheet(rows)
       const wb = XLSX.utils.book_new()
-      XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(logRows), 'Push log')
       XLSX.utils.book_append_sheet(wb, ws, 'Pushed devices')
       const suffix = exportFrom === exportTo ? exportFrom : `${exportFrom}_to_${exportTo}`
       XLSX.writeFile(wb, `DrFone_pushes_${suffix}.xlsx`)
@@ -265,7 +231,7 @@ export default function DrfonePushesPage() {
                   {stations.map(s => (
                     <tr
                       key={s.name}
-                      onClick={() => { setStation(station === s.name ? null : s.name); setTab('devices') }}
+                      onClick={() => setStation(station === s.name ? null : s.name)}
                       className={`cursor-pointer hover:bg-gray-50 ${station === s.name ? 'bg-blue-50' : ''}`}
                     >
                       <td className="px-3 py-2 font-semibold">{s.name}</td>
@@ -307,10 +273,6 @@ export default function DrfonePushesPage() {
                 </label>
               )}
               <div className="ml-auto flex gap-2">
-                <div className="flex border rounded overflow-hidden text-xs font-bold">
-                  <button onClick={() => setTab('devices')} className={`px-3 py-1.5 ${tab === 'devices' ? 'bg-slate-900 text-white' : ''}`}>Devices</button>
-                  <button onClick={() => setTab('log')} className={`px-3 py-1.5 ${tab === 'log' ? 'bg-slate-900 text-white' : ''}`}>Push log</button>
-                </div>
                 <label className="flex items-center gap-1 text-xs text-gray-600">
                   From <input type="date" value={exportFrom} max={data.today} onChange={e => setExportFrom(e.target.value)} className="border rounded px-1.5 py-1" />
                 </label>
@@ -319,7 +281,7 @@ export default function DrfonePushesPage() {
                 </label>
                 <button onClick={exportExcel} disabled={exporting || !exportFrom || !exportTo} className="px-3 py-1.5 bg-green-600 text-white rounded text-xs font-bold disabled:opacity-40">
                   {exporting
-                    ? `Exporting... ${exportCount.toLocaleString()} devices · ${exportLogCount.toLocaleString()} calls`
+                    ? `Exporting... ${exportCount.toLocaleString()} devices`
                     : 'Export full range'}
                 </button>
                 <span className="self-center text-xs text-gray-500">Auto-refreshes every 30 seconds</span>
@@ -329,12 +291,12 @@ export default function DrfonePushesPage() {
 
             {exportError && <p className="px-4 py-2 text-sm text-red-700 bg-red-50 border-b">{exportError}</p>}
             <p className="px-4 py-2 text-xs text-gray-500 border-b">
-              Showing the latest {tab === 'devices' ? `${data.latest.length} devices` : `${data.logs.length} push calls`} of the day{station ? ' (this station only)' : ''}. Counts above include everything. Export includes every unique device and every push call in the selected date range.
+              Showing the latest {data.latest.length} devices of the day{station ? ' (this station only)' : ''}. Counts above include everything. Export includes every unique device in the selected date range.
             </p>
             <div className="overflow-x-auto">
               {loading ? (
                 <p className="p-6 text-sm text-gray-500">Loading...</p>
-              ) : tab === 'devices' ? (
+              ) : (
                 shown.length === 0 ? (
                   <p className="p-6 text-sm text-gray-500">{station ? 'No devices from this station.' : testCount ? 'Only test devices this day.' : 'No devices pushed on this day.'}</p>
                 ) : (
@@ -369,33 +331,6 @@ export default function DrfonePushesPage() {
                     </tbody>
                   </table>
                 )
-              ) : data.logs.length === 0 ? (
-                <p className="p-6 text-sm text-gray-500">No push calls on this day.</p>
-              ) : (
-                <table className="w-full text-sm">
-                  <thead className="bg-gray-50 text-xs text-gray-500 uppercase">
-                    <tr>{['Time', 'Result', 'Received', 'New', 'Updated', 'Older skipped', 'Rejected', 'From IP', 'Note'].map(h => <th key={h} className="px-3 py-2 text-left">{h}</th>)}</tr>
-                  </thead>
-                  <tbody className="divide-y">
-                    {data.logs.map(l => (
-                      <tr key={l.id}>
-                        <td className="px-3 py-2 whitespace-nowrap">{time(l.created_at)}</td>
-                        <td className="px-3 py-2">
-                          <span className={`px-2 py-0.5 rounded text-xs font-semibold ${l.status === 200 ? 'bg-green-100 text-green-700' : 'bg-red-100 text-red-700'}`}>
-                            {l.status === 200 ? (l.dry_run ? 'Dry run' : 'OK') : `Failed ${l.status}`}
-                          </span>
-                        </td>
-                        <td className="px-3 py-2">{l.received}</td>
-                        <td className="px-3 py-2">{l.inserted}</td>
-                        <td className="px-3 py-2">{l.updated}</td>
-                        <td className="px-3 py-2">{l.skipped_older}</td>
-                        <td className={`px-3 py-2 ${l.rejected ? 'text-red-600 font-semibold' : ''}`}>{l.rejected}</td>
-                        <td className="px-3 py-2 font-mono text-xs">{l.source_ip || '—'}</td>
-                        <td className="px-3 py-2 text-xs text-gray-600">{l.error || ''}</td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
               )}
             </div>
           </div>

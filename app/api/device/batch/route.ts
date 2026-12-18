@@ -11,7 +11,7 @@ export const runtime = 'nodejs'
 export const dynamic = 'force-dynamic'
 
 const MAX = 2000
-const COLUMNS = 'imei,model,gb,color,region_code,grade,carrier,fail,battery_health,battery_pct,is_fail'
+const COLUMNS = 'imei,model,gb,color,region_code,grade,carrier,battery_health,battery_pct,is_fail'
 
 export async function POST(request: NextRequest) {
   const access = await getCallerAccess(request)

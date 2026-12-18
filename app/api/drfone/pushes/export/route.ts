@@ -49,7 +49,6 @@ export async function GET(request: NextRequest) {
 
   const db = master()
   const pushedAt = new Map<string, string>()
-  const exportedLogs = []
   let logOffset = offset
   let done = false
 
@@ -75,7 +74,6 @@ export async function GET(request: NextRequest) {
       if (pushedAt.size > 0 && pushedAt.size + newImeis.length > DEVICE_PAGE_SIZE) break
 
       processed++
-      exportedLogs.push(log)
       if (log.status === 200 && !log.dry_run) {
         for (const imei of log.imeis || []) {
           if (!pushedAt.has(imei)) pushedAt.set(imei, log.created_at)
@@ -122,6 +120,5 @@ export async function GET(request: NextRequest) {
     nextOffset: logOffset,
     done,
     devices: details,
-    logs: exportedLogs,
   })
 }

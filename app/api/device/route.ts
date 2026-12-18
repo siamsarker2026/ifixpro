@@ -24,7 +24,7 @@ export async function GET(request: Request) {
     // Query Supabase safely using maybeSingle() to prevent single-object coercion crashes
     const { data, error } = await masterSupabase
       .from('device_master')
-      .select('*')
+      .select('imei,imei2,model,gb,color,grade,model_no,serial,region_code,battery_serial,battery_health,cycle_count,mdm_lock,sim_lock,tester_name,test_time,fail')
       .eq('imei', cleanImei)
       .maybeSingle()
 

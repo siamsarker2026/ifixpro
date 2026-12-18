@@ -36,20 +36,11 @@ async function load(): Promise<Record<string, string[]>> {
     counts.set(model, m)
   }
 
-  // Fast path: grouped in the database (master-scaling.sql), ~100 rows
+  // Grouped in the database (master-scaling.sql), ~100 rows.
   const grouped = await db.rpc('model_colours')
-  if (!grouped.error && Array.isArray(grouped.data)) {
-    for (const r of grouped.data as { model: string; color: string; devices: number }[]) add(r.model, r.color, Number(r.devices) || 0)
-    return finish(counts)
-  }
-
-  // Fallback until that SQL is run: read every device
-  for (let from = 0; from < 200_000; from += 1000) {
-    const { data, error } = await db.from('device_master').select('model,color').order('id').range(from, from + 999)
-    if (error) throw new Error(error.message)
-    for (const r of data || []) add(r.model, r.color, 1)
-    if (!data || data.length < 1000) break
-  }
+  if (grouped.error) throw new Error(grouped.error.message)
+  if (!Array.isArray(grouped.data)) throw new Error('Invalid model_colours response')
+  for (const r of grouped.data as { model: string; color: string; devices: number }[]) add(r.model, r.color, Number(r.devices) || 0)
   return finish(counts)
 }
 

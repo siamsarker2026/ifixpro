@@ -43,7 +43,7 @@ export default function InventorySummaryPage() {
   const [options, setOptions] = useState<{ models: string[]; gbs: string[]; colors: string[]; grades: string[] }>({
     models: [], gbs: [], colors: [], grades: []
   })
-  const [totals, setTotals] = useState<{ total: number; fail: number } | null>(null)
+  const [totals, setTotals] = useState<{ total: number; pass: number; fail: number } | null>(null)
 
   const [rows, setRows] = useState<any[]>([])
   const [matchCount, setMatchCount] = useState(0)
@@ -90,13 +90,14 @@ export default function InventorySummaryPage() {
   // One-time: dropdown options + whole-database Pass/Fail totals (count-only, no rows).
   useEffect(() => {
     async function loadStatic() {
-      const [optRes, totalRes, failRes] = await Promise.all([
+      const [optRes, totalRes, passRes, failRes] = await Promise.all([
         masterSupabase.rpc('inventory_filter_options'),
         masterSupabase.from('device_master').select('imei', { count: 'exact', head: true }),
+        masterSupabase.from('device_master').select('imei', { count: 'exact', head: true }).eq('is_fail', false),
         masterSupabase.from('device_master').select('imei', { count: 'exact', head: true }).eq('is_fail', true)
       ])
 
-      const firstError = optRes.error || totalRes.error || failRes.error
+      const firstError = optRes.error || totalRes.error || passRes.error || failRes.error
       if (firstError) {
         setErrorMsg(
           `${firstError.message} — if this mentions inventory_filter_options, is_fail or battery_pct, run inventory-scaling.sql in the Master Supabase project first.`
@@ -111,7 +112,7 @@ export default function InventorySummaryPage() {
           grades: o.grades || []
         })
       }
-      setTotals({ total: totalRes.count || 0, fail: failRes.count || 0 })
+      setTotals({ total: totalRes.count || 0, pass: passRes.count || 0, fail: failRes.count || 0 })
       setInitialLoading(false)
     }
     loadStatic()
@@ -202,7 +203,7 @@ export default function InventorySummaryPage() {
   }
 
   const totalPages = Math.max(1, Math.ceil(matchCount / PAGE_SIZE))
-  const passCount = totals ? totals.total - totals.fail : 0
+  const passCount = totals?.pass || 0
 
   return (
     <div className="max-w-6xl mx-auto space-y-6">
