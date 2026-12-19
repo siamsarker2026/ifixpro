@@ -30,6 +30,8 @@ export default function DailyTechnicianStockPage() {
   const [technicians, setTechnicians] = useState<any[]>([])
   const [stockRecords, setStockRecords] = useState<any[]>([])
   const [prevStockMap, setPrevStockMap] = useState<Map<string, any>>(new Map())
+  const [previousAssignedItems, setPreviousAssignedItems] = useState<any[]>([])
+  const [previousReceivedItems, setPreviousReceivedItems] = useState<any[]>([])
   const [dateItems, setDateItems] = useState<any[]>([])
   const [loading, setLoading] = useState(true)
   // True only until the first successful fetch — after that, refetches
@@ -74,16 +76,15 @@ export default function DailyTechnicianStockPage() {
       { data: techData, error: techError },
       { data: profilesData },
       { data: servicesData },
-      { data: prevStockData },
-      { data: stockData, error: stockError },
+      stockRead,
       { data: itemsData, error: itemsError },
       { data: carriedData, error: carriedError }
     ] = await Promise.all([
       supabase.from('technicians_vendors').select('id, name, type').order('name', { ascending: true }),
       supabase.from('profiles').select('*'),
       supabase.from('services').select('id, name'),
-      supabase.from('daily_technician_stock').select('*').eq('stock_date', prevDate),
-      supabase.from('daily_technician_stock').select('*').eq('stock_date', selectedDate),
+      fetch(`/api/reports/requests/stock-verification?date=${encodeURIComponent(selectedDate)}&prev=${encodeURIComponent(prevDate)}`, { cache: 'no-store' })
+        .then(async res => ({ ok: res.ok, ...(await res.json().catch(() => ({}))) })),
       supabase.from('repair_request_items').select(itemColumns).gte('created_at', startISO).lt('created_at', endISO),
       // Carried over: assigned BEFORE this day and still with the technician
       // when the day started (never received, or received on/after the day
@@ -92,6 +93,12 @@ export default function DailyTechnicianStockPage() {
         .lt('created_at', startISO)
         .or(`received_at.is.null,received_at.gte.${startISO}`)
     ])
+
+    const prevStockData = stockRead.ok ? stockRead.previous || [] : []
+    const stockData = stockRead.ok ? stockRead.today || [] : []
+    const prevAssignedItems = stockRead.ok ? stockRead.previousAssignedItems || [] : []
+    const prevReceivedItems = stockRead.ok ? stockRead.previousReceivedItems || [] : []
+    const stockError = stockRead.ok ? null : { message: stockRead.error || 'Could not load stock records' }
 
     if (techError) {
       setErrorMsg(techError.message)
@@ -118,7 +125,9 @@ export default function DailyTechnicianStockPage() {
     // Service names: repair_request_items.service_ids is an array of UUIDs.
     const serviceMap = new Map((servicesData || []).map((s: any) => [s.id, s.name]))
 
-    setPrevStockMap(new Map((prevStockData || []).map(s => [s.technician_id, s])))
+    setPrevStockMap(new Map((prevStockData || []).map((s: any) => [s.technician_id, s])))
+    setPreviousAssignedItems(prevAssignedItems)
+    setPreviousReceivedItems(prevReceivedItems)
 
     if (stockError) {
       setErrorMsg(stockError.message)
@@ -189,11 +198,42 @@ export default function DailyTechnicianStockPage() {
     }
   })
 
+  const startMs = new Date(getDubaiDayRangeUTC(selectedDate).startISO).getTime()
+  const endMs = new Date(getDubaiDayRangeUTC(selectedDate).endISO).getTime()
+  const receivedStatusCounts = new Map<string, Record<string, number>>()
+  listItems.forEach(item => {
+    const receivedMs = item.received_at_asof ? new Date(item.received_at_asof).getTime() : NaN
+    if (!item.technician_id || !Number.isFinite(receivedMs) || receivedMs < startMs || receivedMs >= endMs) return
+    const counts = receivedStatusCounts.get(item.technician_id) || {}
+    const status = item.display_status || 'Repaired'
+    counts[status] = (counts[status] || 0) + 1
+    receivedStatusCounts.set(item.technician_id, counts)
+  })
+
   const isDayLocked = stockRecords.length > 0 && stockRecords.every(s => s.locked_at !== null)
 
   const rowsWithMetrics = technicians.map(tech => {
     const prevStock = prevStockMap.get(tech.id)
-    const defaultOpening = prevStock ? (prevStock.closing_pending || 0) : 0
+    const prevAssignedCount = previousAssignedItems.filter(item =>
+      item.technician_id === tech.id && item.created_at
+    ).length
+    const prevAssignedFallback = prevStock?.newly_given || 0
+    const prevGiven = prevAssignedCount > 0 ? prevAssignedCount : prevAssignedFallback
+    const prevCompleted = previousReceivedItems.filter(item =>
+      item.technician_id === tech.id &&
+      item.received_at &&
+      item.current_status &&
+      item.current_status !== 'Assigned'
+    ).length
+    const prevCompletedFallback = prevStock
+      ? (prevStock.repaired || 0) + (prevStock.reworked || 0) + (prevStock.opened || 0) +
+        (prevStock.checked || 0) + (prevStock.closed || 0) + (prevStock.rejected_return || 0)
+      : 0
+    const completedForCarry = prevCompleted > 0 ? prevCompleted : prevCompletedFallback
+    const calculatedPrevPending = prevStock
+      ? Math.max(0, (prevStock.opening_pending || 0) + prevGiven - completedForCarry)
+      : 0
+    const defaultOpening = prevStock ? calculatedPrevPending : 0
 
     const stock = stockMap.get(tech.id) || {
       id: null,
@@ -210,28 +250,34 @@ export default function DailyTechnicianStockPage() {
       locked_at: null
     }
 
-    const openingPending = stock.opening_pending > 0 ? stock.opening_pending : defaultOpening
-    const completedCount = (stock.repaired || 0) + (stock.reworked || 0) + (stock.opened || 0) + (stock.checked || 0) + (stock.closed || 0) + (stock.rejected_return || 0)
+    const receivedCounts = receivedStatusCounts.get(tech.id) || {}
+    const repaired = receivedCounts.Repaired ? receivedCounts.Repaired : (stock.repaired || 0)
+    const reworked = receivedCounts.Reworked ? receivedCounts.Reworked : (stock.reworked || 0)
+    const opened = receivedCounts.Opened ? receivedCounts.Opened : (stock.opened || 0)
+    const checked = receivedCounts.Checked ? receivedCounts.Checked : (stock.checked || 0)
+    const closed = receivedCounts.Closed ? receivedCounts.Closed : (stock.closed || 0)
+    const rejected = receivedCounts.Rejected ? receivedCounts.Rejected : (stock.rejected_return || 0)
 
-    let newlyGiven = stock.newly_given > 0 ? stock.newly_given : (assignedItemCounts.get(tech.id) || 0)
-    let totalGiven = openingPending + newlyGiven
+    const openingPending = prevStock ? defaultOpening : (stock.opening_pending || 0)
+    const completedCount = repaired + reworked + opened + checked + closed + rejected
 
-    if (totalGiven < completedCount) {
-      totalGiven = completedCount
-      newlyGiven = totalGiven - openingPending
-    }
-    
-    const pending = stock.closing_pending !== undefined && stock.closing_pending !== null && stock.closing_pending > 0
-      ? stock.closing_pending 
-      : Math.max(0, totalGiven - completedCount)
+    const newlyGiven = stock.newly_given > 0 ? stock.newly_given : (assignedItemCounts.get(tech.id) || 0)
+    const totalGiven = newlyGiven
+    const pending = Math.max(0, openingPending + totalGiven - completedCount)
 
-    const isRequired = totalGiven > 0 || completedCount > 0 || pending > 0
+    const isRequired = openingPending > 0 || totalGiven > 0 || completedCount > 0 || pending > 0
 
     return {
       ...tech,
       ...stock,
       id: tech.id, // must come AFTER ...stock, which carries its own `id` (or null)
       stock_record_id: stock.id, // stock record primary key, kept separately
+      repaired,
+      reworked,
+      opened,
+      checked,
+      closed,
+      rejected_return: rejected,
       opening_pending: openingPending,
       newly_given: newlyGiven,
       totalGiven,
@@ -281,42 +327,39 @@ export default function DailyTechnicianStockPage() {
     if (isDayLocked) return
 
     const newStatus = !currentStatus
-
-    if (stockRecordId) {
-      const { error } = await supabase
-        .from('daily_technician_stock')
-        .update({
-          physical_verified: newStatus,
-          verified_at: newStatus ? new Date().toISOString() : null,
-          opening_pending: calculatedOpening,
-          newly_given: calculatedGiven,
-          closing_pending: calculatedPending
-        })
-        .eq('id', stockRecordId)
-
-      if (error) {
-        alert('Error updating verification: ' + error.message)
-        return
-      }
-    } else {
-      const { error } = await supabase
-        .from('daily_technician_stock')
-        .insert({
-          technician_id: techId,
-          stock_date: selectedDate,
-          opening_pending: calculatedOpening,
-          newly_given: calculatedGiven,
-          closing_pending: calculatedPending,
-          physical_verified: newStatus,
-          verified_at: newStatus ? new Date().toISOString() : null
-        })
-
-      if (error) {
-        alert('Error creating verification record: ' + error.message)
-        return
-      }
+    const res = await fetch('/api/reports/requests/stock-verification', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        stockRecordId,
+        technicianId: techId,
+        stockDate: selectedDate,
+        physicalVerified: newStatus,
+        openingPending: calculatedOpening,
+        newlyGiven: calculatedGiven,
+        closingPending: calculatedPending,
+      }),
+    })
+    const json = await res.json().catch(() => ({}))
+    if (!res.ok) {
+      alert(`Error saving verification record: ${json.error || 'Request failed'}`)
+      return
     }
-    fetchData()
+    if (json.record) {
+      setStockRecords(prev => {
+        const nextRecord = json.record
+        const index = prev.findIndex(r =>
+          r.id === nextRecord.id ||
+          (r.technician_id === techId && r.stock_date === selectedDate)
+        )
+        if (index >= 0) {
+          return prev.map((r, i) => i === index ? { ...r, ...nextRecord } : r)
+        }
+        return [...prev, nextRecord]
+      })
+    } else {
+      fetchData()
+    }
   }
 
   async function saveOtherWork(row: any) {
@@ -362,16 +405,18 @@ export default function DailyTechnicianStockPage() {
     if (!allRequiredMatched) return
     if (!confirm(`Are you sure you want to permanently lock the daily stock and verification records for ${selectedDate}?`)) return
 
-    const { error } = await supabase
-      .from('daily_technician_stock')
-      .update({ locked_at: new Date().toISOString() })
-      .eq('stock_date', selectedDate)
-
-    if (error) alert('Error locking day: ' + error.message)
-    else {
-      alert('Day successfully locked and archived as immutable.')
-      fetchData()
+    const res = await fetch('/api/reports/requests/stock-verification', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'lock', stockDate: selectedDate }),
+    })
+    const json = await res.json().catch(() => ({}))
+    if (!res.ok) {
+      alert('Error locking day: ' + (json.error || 'Request failed'))
+      return
     }
+    alert('Day successfully locked and archived as immutable.')
+    fetchData()
   }
 
   function exportToExcel() {
@@ -451,11 +496,11 @@ export default function DailyTechnicianStockPage() {
     doc.text(`Date: ${selectedDate} | Status: ${isDayLocked ? 'LOCKED & IMMUTABLE' : 'OPEN'}`, 14, 28)
     doc.text(`Verification Progress: ${matchedCount} / ${requiredTechs.length} Technicians Matched`, 14, 34)
 
-    const tableColumn = ['Technician', 'Opening', 'Given', 'Repaired', 'Reworked', 'Opened', 'Checked', 'Closed', 'Rejected', 'Pending', 'Verification', 'Other Work / Remarks']
+    const tableColumn = ['Technician', 'Given', 'Opening', 'Repaired', 'Reworked', 'Opened', 'Checked', 'Closed', 'Rejected', 'Pending', 'Verification', 'Other Work / Remarks']
     const tableRows = rowsWithMetrics.map(r => [
       r.name,
-      r.opening_pending,
       r.totalGiven,
+      r.opening_pending,
       r.repaired,
       r.reworked,
       r.opened,
@@ -473,7 +518,7 @@ export default function DailyTechnicianStockPage() {
       head: [tableColumn],
       body: tableRows,
       foot: [[
-        'TOTAL', totals.opening, totals.given, totals.repaired, totals.reworked,
+        'TOTAL', totals.given, totals.opening, totals.repaired, totals.reworked,
         totals.opened, totals.checked, totals.closed, totals.rejected, totals.pending,
         `${matchedCount}/${requiredTechs.length}`, ''
       ]],
@@ -579,9 +624,8 @@ export default function DailyTechnicianStockPage() {
             <thead className="bg-slate-900 text-white uppercase font-bold">
               <tr>
                 <th className="p-4">Technician</th>
-                <th className="p-4">Other Work / Remarks</th>
-                <th className="p-4 text-center">Opening</th>
                 <th className="p-4 text-center">Given</th>
+                <th className="p-4 text-center">Opening</th>
                 <th className="p-4 text-center">Repaired</th>
                 <th className="p-4 text-center">Reworked</th>
                 <th className="p-4 text-center">Opened</th>
@@ -590,6 +634,7 @@ export default function DailyTechnicianStockPage() {
                 <th className="p-4 text-center">Rejected</th>
                 <th className="p-4 text-center">Pending</th>
                 <th className="p-4 text-center">Physical Verification</th>
+                <th className="p-4">Other Work / Remarks</th>
               </tr>
             </thead>
             <tbody className="divide-y">
@@ -599,21 +644,8 @@ export default function DailyTechnicianStockPage() {
                     {row.name}
                     {!row.isRequired && <span className="ml-2 text-[10px] text-gray-400 font-normal">(Inactive)</span>}
                   </td>
-                  <td className="p-2">
-                    <input
-                      type="text"
-                      value={otherWorkDraft[row.id] ?? row.other_work ?? ''}
-                      onChange={(e) => setOtherWorkDraft(prev => ({ ...prev, [row.id]: e.target.value }))}
-                      onBlur={() => saveOtherWork(row)}
-                      onKeyDown={(e) => { if (e.key === 'Enter') e.currentTarget.blur() }}
-                      disabled={isDayLocked || loading}
-                      placeholder="e.g. 20 pcs Glue remove + 70 pcs clay"
-                      maxLength={300}
-                      className="w-64 px-2 py-1.5 text-xs border rounded-md font-normal text-slate-800 placeholder:text-gray-300 focus:outline-none focus:ring-2 focus:ring-slate-900 disabled:bg-gray-50 disabled:text-gray-500"
-                    />
-                  </td>
-                  <td className="p-4 text-center font-mono text-slate-600">{row.opening_pending}</td>
                   <td className="p-4 text-center font-mono font-bold text-slate-900">{row.totalGiven}</td>
+                  <td className="p-4 text-center font-mono text-slate-600">{row.opening_pending}</td>
                   <td className="p-4 text-center font-mono font-bold text-emerald-600">{row.repaired}</td>
                   <td className="p-4 text-center font-mono text-gray-600">{row.reworked}</td>
                   <td className="p-4 text-center font-mono text-gray-600">{row.opened}</td>
@@ -638,15 +670,27 @@ export default function DailyTechnicianStockPage() {
                       <span className="text-gray-400 text-[10px]">No Stock</span>
                     )}
                   </td>
+                  <td className="p-2">
+                    <input
+                      type="text"
+                      value={otherWorkDraft[row.id] ?? row.other_work ?? ''}
+                      onChange={(e) => setOtherWorkDraft(prev => ({ ...prev, [row.id]: e.target.value }))}
+                      onBlur={() => saveOtherWork(row)}
+                      onKeyDown={(e) => { if (e.key === 'Enter') e.currentTarget.blur() }}
+                      disabled={isDayLocked || loading}
+                      placeholder="e.g. 20 pcs Glue remove + 70 pcs clay"
+                      maxLength={300}
+                      className="w-64 px-2 py-1.5 text-xs border rounded-md font-normal text-slate-800 placeholder:text-gray-300 focus:outline-none focus:ring-2 focus:ring-slate-900 disabled:bg-gray-50 disabled:text-gray-500"
+                    />
+                  </td>
                 </tr>
               ))}
             </tbody>
             <tfoot>
               <tr className="bg-slate-100 font-bold border-t-2 border-slate-300">
                 <td className="p-4 text-slate-900">TOTAL</td>
-                <td className="p-4"></td>
-                <td className="p-4 text-center font-mono text-slate-700">{matrixTotals.opening}</td>
                 <td className="p-4 text-center font-mono text-slate-900">{matrixTotals.given}</td>
+                <td className="p-4 text-center font-mono text-slate-700">{matrixTotals.opening}</td>
                 <td className="p-4 text-center font-mono text-emerald-700">{matrixTotals.repaired}</td>
                 <td className="p-4 text-center font-mono text-gray-700">{matrixTotals.reworked}</td>
                 <td className="p-4 text-center font-mono text-gray-700">{matrixTotals.opened}</td>
@@ -655,6 +699,7 @@ export default function DailyTechnicianStockPage() {
                 <td className="p-4 text-center font-mono text-rose-700">{matrixTotals.rejected}</td>
                 <td className="p-4 text-center font-mono text-amber-700">{matrixTotals.pending}</td>
                 <td className="p-4 text-center font-mono text-slate-700">{matchedCount} / {requiredTechs.length}</td>
+                <td className="p-4"></td>
               </tr>
             </tfoot>
           </table>

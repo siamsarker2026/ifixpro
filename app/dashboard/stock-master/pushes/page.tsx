@@ -1,6 +1,6 @@
 'use client'
 
-import { useEffect, useState, useCallback } from 'react'
+import { useEffect, useState, useCallback, useRef } from 'react'
 import Link from 'next/link'
 import * as XLSX from 'xlsx'
 
@@ -34,7 +34,8 @@ const fmt = (iso: string | null) =>
 const time = (iso: string) =>
   new Date(iso).toLocaleTimeString('en-GB', { timeZone: 'Asia/Dubai', hour: '2-digit', minute: '2-digit', second: '2-digit' })
 
-const REFRESH_INTERVAL_MS = 30_000
+const REFRESH_INTERVAL_MS = 5 * 60_000
+const IDLE_TIMEOUT_MS = 10 * 60_000
 
 function Stat({ label, s, active, onClick }: { label: string; s: Summary; active?: boolean; onClick?: () => void }) {
   return (
@@ -67,6 +68,7 @@ export default function DrfonePushesPage() {
   const [exporting, setExporting] = useState(false)
   const [exportCount, setExportCount] = useState(0)
   const [exportError, setExportError] = useState('')
+  const lastActivityRef = useRef(Date.now())
 
   // Per station counts come from the database (every device of the day)
   const stations = data?.stations || []
@@ -104,9 +106,18 @@ export default function DrfonePushesPage() {
   }, [load])
 
   useEffect(() => {
+    const markActive = () => { lastActivityRef.current = Date.now() }
+    const events: (keyof WindowEventMap)[] = ['pointerdown', 'keydown', 'scroll']
+    events.forEach(event => window.addEventListener(event, markActive, { passive: true }))
+    return () => events.forEach(event => window.removeEventListener(event, markActive))
+  }, [])
+
+  useEffect(() => {
     if (!data) return
     const interval = window.setInterval(() => {
-      if (document.visibilityState === 'visible') void load(date, true)
+      if (document.visibilityState === 'visible' && Date.now() - lastActivityRef.current < IDLE_TIMEOUT_MS) {
+        void load(date, true)
+      }
     }, REFRESH_INTERVAL_MS)
     return () => window.clearInterval(interval)
   }, [data, date, load])
@@ -284,7 +295,7 @@ export default function DrfonePushesPage() {
                     ? `Exporting... ${exportCount.toLocaleString()} devices`
                     : 'Export full range'}
                 </button>
-                <span className="self-center text-xs text-gray-500">Auto-refreshes every 30 seconds</span>
+                <span className="self-center text-xs text-gray-500">Auto-refreshes every 5 minutes while active</span>
                 <button onClick={() => { setLoading(true); load(date) }} className="px-3 py-1.5 border rounded text-xs font-bold hover:bg-gray-50">↻ Refresh</button>
               </div>
             </div>
