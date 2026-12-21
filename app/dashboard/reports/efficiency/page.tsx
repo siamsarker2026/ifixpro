@@ -61,9 +61,12 @@ function manualToText(rec: any) {
 }
 
 const NO_TECH = '__none'
+const GLASS_SERVICE_NAMES = ['Opening for glass', 'Closing for glass', 'Clay filling', 'Water tape remove']
+const GLASS_STATUSES = ['Closed', 'Open', 'Clay Done', 'Water Tape Remove Done']
 
 export default function DailyWorkEfficiencyPage() {
   const [selectedDate, setSelectedDate] = useState<string>(dubaiToday())
+  const [teamTab, setTeamTab] = useState<'repair' | 'glass'>('repair')
   const [loading, setLoading] = useState(true)
   const [initialLoading, setInitialLoading] = useState(true)
   const [errorMsg, setErrorMsg] = useState('')
@@ -77,6 +80,9 @@ export default function DailyWorkEfficiencyPage() {
   const [otherWork, setOtherWork] = useState<Record<string, string>>({})
   const [efficiencyRecs, setEfficiencyRecs] = useState<Record<string, any>>({})
   const [effDraft, setEffDraft] = useState<Record<string, string>>({})
+  const [glassItems, setGlassItems] = useState<any[]>([])
+  const [glassListTechnician, setGlassListTechnician] = useState('ALL')
+  const [glassListStatus, setGlassListStatus] = useState('ALL')
 
   useEffect(() => {
     setEffDraft({})
@@ -98,13 +104,13 @@ export default function DailyWorkEfficiencyPage() {
       stockRes,
       effRes
     ] = await Promise.all([
-      supabase.from('technicians_vendors').select('id, name').order('name', { ascending: true }),
+      supabase.from('technicians_vendors').select('id, name, type').order('name', { ascending: true }),
       supabase.from('services').select('id, name'),
       supabase.from('daily_targets').select('*').order('created_at', { ascending: false }),
       // Output of the day: items received during the selected Dubai day.
       fetchAll((from, to) =>
         supabase.from('repair_request_items')
-          .select('id, technician_id, service_ids, model, current_status')
+          .select('id, imei, technician_id, service_ids, model, current_status, received_at')
           .gte('received_at', startISO).lt('received_at', endISO)
           .order('id').range(from, to)
       ),
@@ -130,10 +136,21 @@ export default function DailyWorkEfficiencyPage() {
     }
 
     setTechnicians(techRes.data || [])
-    setServices(servicesRes.data || [])
+    const allServices = servicesRes.data || []
+    setServices(allServices)
     setTargets(targetsRes.data || [])
-    setReceivedItems(receivedRes.data)
-    setPendingItems(pendingRes.data)
+    const glassServiceIds = new Set(allServices
+      .filter((s: any) => ['Opening for glass', 'Closing for glass', 'Clay filling', 'Water tape remove'].includes(s.name))
+      .map((s: any) => s.id))
+    const glassIds = new Set(allServices
+      .filter((s: any) => GLASS_SERVICE_NAMES.includes(s.name))
+      .map((s: any) => s.id))
+    setGlassItems((receivedRes.data || []).filter((item: any) =>
+      (item.service_ids || []).some((id: string) => glassIds.has(id))))
+    setReceivedItems((receivedRes.data || []).filter((item: any) =>
+      !(item.service_ids || []).some((id: string) => glassServiceIds.has(id))))
+    setPendingItems((pendingRes.data || []).filter((item: any) =>
+      !(item.service_ids || []).some((id: string) => glassServiceIds.has(id))))
 
     const ow: Record<string, string> = {}
     ;(stockRes.data || []).forEach((r: any) => {
@@ -233,7 +250,7 @@ export default function DailyWorkEfficiencyPage() {
       !!otherWork[tid] ||
       !!efficiencyRecs[tid]
     const cols: { id: string; name: string }[] = technicians
-      .filter((t: any) => active(t.id))
+      .filter((t: any) => t.type !== 'glass' && active(t.id))
       .map((t: any) => ({ id: t.id, name: t.name }))
     if (active(NO_TECH)) cols.push({ id: NO_TECH, name: 'Unassigned' })
 
@@ -252,6 +269,39 @@ export default function DailyWorkEfficiencyPage() {
       totalRejected: sum(rejectedByTech)
     }
   }, [receivedItems, pendingItems, technicians, services, targets, otherWork, efficiencyRecs])
+
+  const glassRows = useMemo(() => technicians
+    .filter((t: any) => t.type === 'glass')
+    .map((t: any) => {
+      const counts = Object.fromEntries(GLASS_STATUSES.map(status => [status, 0]))
+      glassItems
+        .filter((item: any) => item.technician_id === t.id)
+        .forEach((item: any) => {
+          if (GLASS_STATUSES.includes(item.current_status)) counts[item.current_status]++
+        })
+      return { technician: t, counts, total: Object.values(counts).reduce((sum: number, n: any) => sum + Number(n), 0) }
+    }), [glassItems, technicians])
+
+  const glassServiceName = new Map<string, string>(
+    services.filter((s: any) => GLASS_SERVICE_NAMES.includes(s.name)).map((s: any) => [s.id, s.name])
+  )
+  const glassTechnicians = technicians.filter((t: any) => t.type === 'glass')
+  const glassListItems = glassItems.filter((item: any) =>
+    (glassListTechnician === 'ALL' || item.technician_id === glassListTechnician) &&
+    (glassListStatus === 'ALL' || item.current_status === glassListStatus)
+  )
+
+  function exportGlassToExcel() {
+    const rows = glassRows.map(row => ({
+      Technician: row.technician.name,
+      ...Object.fromEntries(GLASS_STATUSES.map(status => [status, row.counts[status] || 0])),
+      Total: row.total,
+    }))
+    const ws = XLSX.utils.json_to_sheet(rows)
+    const wb = XLSX.utils.book_new()
+    XLSX.utils.book_append_sheet(wb, ws, 'Glass Efficiency')
+    XLSX.writeFile(wb, `Glass_Work_Efficiency_${selectedDate}.xlsx`)
+  }
 
   async function saveManual(techId: string) {
     if (techId === NO_TECH || manualSetupMsg) return
@@ -407,19 +457,21 @@ export default function DailyWorkEfficiencyPage() {
         </div>
         <div className="flex flex-wrap items-center gap-3">
           <button
-            onClick={exportToExcel}
-            disabled={colCount === 0}
+            onClick={teamTab === 'glass' ? exportGlassToExcel : exportToExcel}
+            disabled={teamTab === 'repair' ? colCount === 0 : false}
             className="px-3 py-2 text-xs font-bold bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg shadow cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
           >
             Export Excel
           </button>
-          <button
-            onClick={exportToPdf}
-            disabled={colCount === 0 || loading}
-            className="px-3 py-2 text-xs font-bold bg-rose-600 hover:bg-rose-700 text-white rounded-lg shadow cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
-          >
-            Export PDF
-          </button>
+          {teamTab === 'repair' && (
+            <button
+              onClick={exportToPdf}
+              disabled={colCount === 0 || loading}
+              className="px-3 py-2 text-xs font-bold bg-rose-600 hover:bg-rose-700 text-white rounded-lg shadow cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+            >
+              Export PDF
+            </button>
+          )}
           <div className="flex items-center gap-2 border-l pl-3">
             <label className="text-xs font-bold text-gray-700">Date:</label>
             <button
@@ -449,6 +501,12 @@ export default function DailyWorkEfficiencyPage() {
       {errorMsg && <div className="p-4 bg-red-50 text-red-700 rounded-lg border text-sm">Database Error: {errorMsg}</div>}
       {manualSetupMsg && <div className="p-4 bg-amber-50 text-amber-800 rounded-lg border border-amber-200 text-xs">{manualSetupMsg}</div>}
 
+      <div className="flex gap-2">
+        <button onClick={() => setTeamTab('repair')} className={`px-4 py-2 rounded-lg text-sm font-bold ${teamTab === 'repair' ? 'bg-slate-900 text-white' : 'border bg-white'}`}>Repair Team</button>
+        <button onClick={() => setTeamTab('glass')} className={`px-4 py-2 rounded-lg text-sm font-bold ${teamTab === 'glass' ? 'bg-slate-900 text-white' : 'border bg-white'}`}>Glass Team</button>
+      </div>
+
+      {teamTab === 'repair' && (
       <div className="bg-white rounded-lg shadow-sm border overflow-hidden">
         {colCount === 0 ? (
           <p className="p-6 text-center text-sm text-gray-500">No repair activity recorded for {selectedDate}.</p>
@@ -564,6 +622,77 @@ export default function DailyWorkEfficiencyPage() {
           </div>
         )}
       </div>
+      )}
+
+      {teamTab === 'glass' && (
+        <div className="space-y-4">
+        <div className="bg-white rounded-lg shadow-sm border overflow-x-auto">
+          <table className="w-full text-left text-xs whitespace-nowrap">
+            <thead className="bg-slate-900 text-white">
+              <tr>
+                <th className="p-3">Technician</th>
+                {GLASS_STATUSES.map(status => <th key={status} className="p-3 text-center">{status}</th>)}
+                <th className="p-3 text-center">Total</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y">
+              {glassRows.map(row => (
+                <tr key={row.technician.id}>
+                  <td className="p-3 font-semibold">{row.technician.name}</td>
+                  {GLASS_STATUSES.map(status => (
+                    <td key={status} className="p-3 text-center font-mono">{row.counts[status] || 0}</td>
+                  ))}
+                  <td className="p-3 text-center font-mono font-bold">{row.total}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+
+        <div className="bg-white rounded-lg shadow-sm border overflow-hidden">
+          <div className="p-4 border-b flex flex-wrap items-center gap-3">
+            <h3 className="font-bold text-sm text-gray-900">Glass IMEI List</h3>
+            <select value={glassListTechnician} onChange={e => setGlassListTechnician(e.target.value)} className="border rounded-lg px-2 py-1.5 text-xs">
+              <option value="ALL">All Glass technicians</option>
+              {glassTechnicians.map((t: any) => <option key={t.id} value={t.id}>{t.name}</option>)}
+            </select>
+            <select value={glassListStatus} onChange={e => setGlassListStatus(e.target.value)} className="border rounded-lg px-2 py-1.5 text-xs">
+              <option value="ALL">All statuses</option>
+              {GLASS_STATUSES.map(status => <option key={status} value={status}>{status}</option>)}
+            </select>
+            <span className="text-xs text-gray-500 ml-auto">{glassListItems.length} IMEI(s)</span>
+          </div>
+          <div className="overflow-x-auto">
+            <table className="w-full text-left text-xs whitespace-nowrap">
+              <thead className="bg-slate-100 text-gray-700">
+                <tr>
+                  <th className="p-3">IMEI</th>
+                  <th className="p-3">Model</th>
+                  <th className="p-3">Technician</th>
+                  <th className="p-3">Service</th>
+                  <th className="p-3">Status</th>
+                  <th className="p-3">Completed At</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y">
+                {glassListItems.length === 0 ? (
+                  <tr><td colSpan={6} className="p-6 text-center text-gray-500">No Glass IMEIs match these filters.</td></tr>
+                ) : glassListItems.map((item: any) => (
+                  <tr key={item.id}>
+                    <td className="p-3 font-mono font-bold">{item.imei}</td>
+                    <td className="p-3">{item.model || '—'}</td>
+                    <td className="p-3">{technicians.find((t: any) => t.id === item.technician_id)?.name || '—'}</td>
+                    <td className="p-3">{(item.service_ids || []).map((id: string) => glassServiceName.get(id)).filter(Boolean).join(', ') || '—'}</td>
+                    <td className="p-3">{item.current_status}</td>
+                    <td className="p-3">{item.received_at ? new Date(item.received_at).toLocaleString() : '—'}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+        </div>
+      )}
 
       <div className="text-[11px] text-gray-500 space-y-1 px-1">
         <p>Output = items received on this day (Dubai time), all statuses except Rejected. Pending = assigned and still not received at the end of the day.</p>

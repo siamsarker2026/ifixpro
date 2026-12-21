@@ -88,6 +88,7 @@ export default function RepairRequestPage() {
     const { data: techData, error: techError } = await supabase
       .from('technicians_vendors')
       .select('*')
+      .in('type', ['repair', 'vendor'])
       .eq('is_active', true)
 
     if (techError) {

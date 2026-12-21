@@ -8,6 +8,14 @@ import { playSuccess, playError, playWarning } from '@/lib/sounds'
 // IMEI. Real IMEIs are 15 digits, so the two can never be confused.
 const PLACEHOLDER_RE = /^\d{1,6}$/
 
+const GLASS_SERVICES = [
+  { name: 'Opening for glass', statusMapping: 'Open' },
+  { name: 'Closing for glass', statusMapping: 'Closed' },
+  { name: 'Clay filling', statusMapping: 'Clay Done' },
+  { name: 'Water tape remove', statusMapping: 'Water Tape Remove Done' },
+]
+const GLASS_STATUSES = ['Closed', 'Open', 'Clay Done', 'Water Tape Remove Done']
+
 interface QueueItem {
   id: string
   imei: string
@@ -26,6 +34,7 @@ interface QueueItem {
 }
 
 export default function RepairReceivePage() {
+  const [teamMode, setTeamMode] = useState<'repair' | 'glass'>('repair')
   const [mode, setMode] = useState<'receive' | 'reject'>('receive')
   const [imeiInput, setImeiInput] = useState('')
   const [rejectionReason, setRejectionReason] = useState('')
@@ -33,6 +42,12 @@ export default function RepairReceivePage() {
   
   const [queue, setQueue] = useState<QueueItem[]>([])
   const [recentProcessed, setRecentProcessed] = useState<any[]>([])
+  const [glassTechnicians, setGlassTechnicians] = useState<any[]>([])
+  const [glassTechnicianId, setGlassTechnicianId] = useState('')
+  const [glassServices, setGlassServices] = useState<any[]>([])
+  const [glassServiceId, setGlassServiceId] = useState('')
+  const [glassStatus, setGlassStatus] = useState(GLASS_STATUSES[0])
+  const [glassRemoveMode, setGlassRemoveMode] = useState(false)
 
   // "Receiving for" lets you catch up on a day you didn't finish scanning,
   // without it silently falling into whichever day you happen to scan on.
@@ -57,13 +72,39 @@ export default function RepairReceivePage() {
   useEffect(() => {
     fetchServices()
     fetchOpenDates()
+    fetchGlassTechnicians()
   }, [])
 
   async function fetchServices() {
-    const { data } = await supabase.from('services').select('id, name')
+    let { data } = await supabase.from('services').select('id, name, status_mapping, is_active')
     if (data) {
+      for (const glassService of GLASS_SERVICES) {
+        if (!data.some(s => s.name === glassService.name)) {
+          await supabase.from('services').insert({
+            name: glassService.name,
+            status_mapping: glassService.statusMapping,
+            is_active: true,
+          })
+        }
+      }
+      const refreshed = await supabase
+        .from('services')
+        .select('id, name, status_mapping, is_active')
+        .order('name')
+      data = refreshed.data || data
       setServicesMap(new Map(data.map(s => [s.id, s.name])))
+      setGlassServices((data || []).filter(s => GLASS_SERVICES.some(gs => gs.name === s.name)))
     }
+  }
+
+  async function fetchGlassTechnicians() {
+    const { data } = await supabase
+      .from('technicians_vendors')
+      .select('id,name,type,is_active')
+      .eq('type', 'glass')
+      .eq('is_active', true)
+      .order('name')
+    setGlassTechnicians(data || [])
   }
 
   async function fetchOpenDates() {
@@ -124,6 +165,15 @@ export default function RepairReceivePage() {
     const cleanImei = imeiInput.trim()
     if (!cleanImei) return
 
+    if (teamMode === 'glass') {
+      if (glassRemoveMode) {
+        await removeGlassScan(cleanImei)
+        return
+      }
+      await submitGlassScan(cleanImei)
+      return
+    }
+
     if (mode === 'reject' && !rejectionReason.trim()) {
       playWarning()
       alert('Please enter a rejection reason before scanning in Reject mode.')
@@ -153,6 +203,139 @@ export default function RepairReceivePage() {
     }
 
     enqueueReceive(cleanImei)
+  }
+
+  async function removeGlassScan(cleanImei: string) {
+    if (!glassTechnicianId) {
+      playWarning()
+      alert('Select a Glass technician before removing.')
+      return
+    }
+    if (!/^\d{15}$/.test(cleanImei)) {
+      playError()
+      alert('Glass Team: scan a valid 15-digit IMEI.')
+      return
+    }
+
+    const { data: matches, error: findError } = await supabase
+      .from('repair_request_items')
+      .select('id,service_ids,current_status')
+      .eq('imei', cleanImei)
+      .eq('technician_id', glassTechnicianId)
+      .eq('current_status', glassStatus)
+      .order('received_at', { ascending: false })
+      .limit(20)
+
+    if (findError) {
+      playError()
+      alert(`Could not find Glass record: ${findError.message}`)
+      return
+    }
+
+    const match = (matches || []).find((row: any) =>
+      (!glassServiceId || (row.service_ids || []).includes(glassServiceId)) &&
+      (row.service_ids || []).some((id: string) => glassServices.some(service => service.id === id))
+    )
+    if (!match) {
+      playError()
+      alert('IMEI is not currently recorded for this Glass technician/status/service.')
+      return
+    }
+
+    const { error: deleteError } = await supabase
+      .from('repair_request_items')
+      .delete()
+      .eq('id', match.id)
+    if (deleteError) {
+      playError()
+      alert(`Error removing Glass scan: ${deleteError.message}`)
+      return
+    }
+
+    setImeiInput('')
+    setRecentProcessed(prev => [{
+      imei: cleanImei,
+      mode: 'glass-remove',
+      status: 'Removed',
+      technician: glassTechnicians.find(t => t.id === glassTechnicianId)?.name || 'Unknown',
+      services: [glassServices.find(s => s.id === glassServiceId)?.name || 'Glass'],
+      time: new Date().toLocaleTimeString(),
+    }, ...prev.slice(0, 9)])
+    playSuccess()
+  }
+
+  async function submitGlassScan(cleanImei: string) {
+    if (!/^\d{15}$/.test(cleanImei)) {
+      playError()
+      alert('Glass Team: scan a valid 15-digit IMEI.')
+      return
+    }
+    if (!glassTechnicianId || !glassServiceId || !glassStatus) {
+      playWarning()
+      alert('Select a Glass technician, service and status before scanning.')
+      return
+    }
+
+    let device: { model: any; gb: any; color: any } | null = null
+    try {
+      const res = await fetch(`/api/device?imei=${cleanImei}`)
+      const result = await res.json()
+      if (result.success && result.device) {
+        device = { model: result.device.model, gb: result.device.gb, color: result.device.color }
+      }
+    } catch {
+      /* Device details are optional for direct Glass logging. */
+    }
+
+    const { data: authData } = await supabase.auth.getUser()
+    const user = authData.user
+    const { data: inserted, error } = await supabase
+      .from('repair_request_items')
+      .insert({
+        technician_id: glassTechnicianId,
+        service_ids: [glassServiceId],
+        imei: cleanImei,
+        model: device?.model || '',
+        storage_gb: device?.gb || '',
+        color: device?.color || '',
+        current_status: glassStatus,
+        assigned_by: user?.id || null,
+        received_at: new Date().toISOString(),
+        received_by: user?.id || null,
+      })
+      .select('id')
+      .single()
+
+    if (error) {
+      playError()
+      alert(`Glass scan failed: ${error.message}`)
+      return
+    }
+
+    if (inserted?.id) {
+      await supabase.from('repair_history_events').insert({
+        repair_request_item_id: inserted.id,
+        imei: cleanImei,
+        technician_id: glassTechnicianId,
+        service_id: glassServiceId,
+        event_type: glassStatus.toUpperCase(),
+        status_snapshot: glassStatus,
+        performed_by: user?.id || null,
+      })
+    }
+
+    const technician = glassTechnicians.find(t => t.id === glassTechnicianId)?.name || 'Unknown'
+    const service = glassServices.find(s => s.id === glassServiceId)?.name || 'Glass'
+    setRecentProcessed(prev => [{
+      imei: cleanImei,
+      mode: 'glass',
+      status: glassStatus,
+      technician,
+      services: [service],
+      time: new Date().toLocaleTimeString(),
+    }, ...prev.slice(0, 9)])
+    setImeiInput('')
+    playSuccess()
   }
 
   async function handleReplaceSubmit(e: React.FormEvent) {
@@ -468,6 +651,31 @@ export default function RepairReceivePage() {
       <div className="bg-white p-4 rounded-lg shadow-sm border flex items-center space-x-6">
         <span className="text-sm font-semibold text-gray-700">Operation Mode:</span>
         <label className="flex items-center space-x-2 cursor-pointer font-medium text-sm text-gray-900">
+          <input
+            type="radio"
+            name="teamMode"
+            checked={teamMode === 'repair'}
+            onChange={() => setTeamMode('repair')}
+            className="w-4 h-4 text-slate-900"
+          />
+          <span>Repair Team</span>
+        </label>
+        <label className="flex items-center space-x-2 cursor-pointer font-medium text-sm text-gray-900">
+          <input
+            type="radio"
+            name="teamMode"
+            checked={teamMode === 'glass'}
+            onChange={() => setTeamMode('glass')}
+            className="w-4 h-4 text-slate-900"
+          />
+          <span>Glass Team</span>
+        </label>
+      </div>
+
+      {teamMode === 'repair' && (
+      <div className="bg-white p-4 rounded-lg shadow-sm border flex items-center space-x-6">
+        <span className="text-sm font-semibold text-gray-700">Receive Action:</span>
+        <label className="flex items-center space-x-2 cursor-pointer font-medium text-sm text-gray-900">
           <input 
             type="radio" 
             name="receiveMode"
@@ -488,7 +696,9 @@ export default function RepairReceivePage() {
           <span>Reject Mode</span>
         </label>
       </div>
+      )}
 
+      {teamMode === 'repair' && (
       <div className="bg-white p-4 rounded-lg shadow-sm border flex items-center gap-3">
         <label className="text-sm font-semibold text-gray-700">Receiving for:</label>
         <select
@@ -507,8 +717,44 @@ export default function RepairReceivePage() {
           </span>
         )}
       </div>
+      )}
 
-      {mode === 'reject' && (
+      {teamMode === 'glass' && (
+        <div className="bg-white p-4 rounded-lg shadow-sm border grid grid-cols-1 md:grid-cols-4 gap-3">
+          <label className="text-sm text-gray-700 space-y-1">
+            <span className="font-semibold">Glass Technician</span>
+            <select value={glassTechnicianId} onChange={e => setGlassTechnicianId(e.target.value)} className="w-full border rounded-lg p-2.5 text-sm bg-white">
+              <option value="">Select technician</option>
+              {glassTechnicians.map(t => <option key={t.id} value={t.id}>{t.name}</option>)}
+            </select>
+          </label>
+          <label className="text-sm text-gray-700 space-y-1">
+            <span className="font-semibold">Glass Service</span>
+            <select value={glassServiceId} onChange={e => setGlassServiceId(e.target.value)} className="w-full border rounded-lg p-2.5 text-sm bg-white">
+              <option value="">Select service</option>
+              {glassServices.map(s => <option key={s.id} value={s.id}>{s.name}</option>)}
+            </select>
+          </label>
+          <label className="text-sm text-gray-700 space-y-1">
+            <span className="font-semibold">Status</span>
+            <select value={glassStatus} onChange={e => setGlassStatus(e.target.value)} className="w-full border rounded-lg p-2.5 text-sm bg-white">
+              {GLASS_STATUSES.map(status => <option key={status} value={status}>{status}</option>)}
+            </select>
+          </label>
+          <div className="text-sm text-gray-700 space-y-1">
+            <span className="font-semibold block">Glass Action</span>
+            <button
+              type="button"
+              onClick={() => setGlassRemoveMode(v => !v)}
+              className={`w-full px-3 py-2.5 rounded-lg text-sm font-bold border ${glassRemoveMode ? 'bg-red-700 text-white border-red-700' : 'bg-white text-red-700 border-red-300 hover:bg-red-50'}`}
+            >
+              {glassRemoveMode ? 'Remove Mode On' : 'Remove'}
+            </button>
+          </div>
+        </div>
+      )}
+
+      {teamMode === 'repair' && mode === 'reject' && (
         <div className="bg-amber-50 border border-amber-200 p-4 rounded-lg space-y-2">
           <label className="block text-sm font-semibold text-amber-900">Rejection Reason (Required)</label>
           <input 
@@ -522,7 +768,7 @@ export default function RepairReceivePage() {
       )}
 
       {/* Continuous Scanner Input Form */}
-      <div className={`p-6 rounded-lg shadow-sm border ${mode === 'receive' ? 'bg-white' : 'bg-red-50/20 border-red-200'}`}>
+      <div className={`p-6 rounded-lg shadow-sm border ${teamMode === 'glass' || mode === 'receive' ? 'bg-white' : 'bg-red-50/20 border-red-200'}`}>
         {pendingReplace && (
           <form onSubmit={handleReplaceSubmit} className="mb-4 p-4 rounded-lg border border-amber-300 bg-amber-50 space-y-3">
             <p className="text-sm font-medium text-amber-900">
@@ -547,7 +793,9 @@ export default function RepairReceivePage() {
 
         <form onSubmit={handleScanSubmit} className="space-y-3">
           <label className="block text-sm font-bold text-gray-900">
-            {mode === 'receive' ? '📥 Continuous Scan IMEI to Receive' : '❌ Continuous Scan IMEI to Reject'}
+            {teamMode === 'glass'
+              ? glassRemoveMode ? '🗑 Glass Team — Scan IMEI to Remove' : '🪟 Glass Team — Scan Completed IMEI'
+              : mode === 'receive' ? '📥 Continuous Scan IMEI to Receive' : '❌ Continuous Scan IMEI to Reject'}
           </label>
           <div className="flex gap-4">
             <input 

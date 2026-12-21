@@ -6,7 +6,7 @@ import { supabase } from '@/lib/supabase'
 export default function TechniciansPage() {
   const [staffList, setStaffList] = useState<any[]>([])
   const [name, setName] = useState('')
-  const [type, setType] = useState('internal')
+  const [type, setType] = useState('repair')
   const [selectedMembers, setSelectedMembers] = useState<string[]>([])
   const [errorMsg, setErrorMsg] = useState('')
 
@@ -62,7 +62,7 @@ export default function TechniciansPage() {
 
     const { error } = await supabase.from('technicians_vendors').insert([{
       name: combinedName,
-      type: 'internal',
+      type: 'repair',
       is_active: true
     }])
 
@@ -102,7 +102,8 @@ export default function TechniciansPage() {
             onChange={(e) => setType(e.target.value)}
             className="bg-white text-gray-900 border border-gray-300 p-2.5 rounded-lg text-sm outline-none"
           >
-            <option value="internal">Internal</option>
+            <option value="repair">Repair</option>
+            <option value="glass">Glass</option>
             <option value="vendor">Vendor</option>
           </select>
           <button type="submit" className="bg-slate-900 text-white p-2.5 rounded-lg font-medium text-sm hover:bg-slate-800">

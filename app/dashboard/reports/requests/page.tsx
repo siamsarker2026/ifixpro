@@ -80,7 +80,7 @@ export default function DailyTechnicianStockPage() {
       { data: itemsData, error: itemsError },
       { data: carriedData, error: carriedError }
     ] = await Promise.all([
-      supabase.from('technicians_vendors').select('id, name, type').order('name', { ascending: true }),
+      supabase.from('technicians_vendors').select('id, name, type').in('type', ['repair', 'vendor']).order('name', { ascending: true }),
       supabase.from('profiles').select('*'),
       supabase.from('services').select('id, name'),
       fetch(`/api/reports/requests/stock-verification?date=${encodeURIComponent(selectedDate)}&prev=${encodeURIComponent(prevDate)}`, { cache: 'no-store' })
@@ -124,6 +124,18 @@ export default function DailyTechnicianStockPage() {
 
     // Service names: repair_request_items.service_ids is an array of UUIDs.
     const serviceMap = new Map((servicesData || []).map((s: any) => [s.id, s.name]))
+    const glassServiceIds = new Set(
+      (servicesData || [])
+        .filter((s: any) => [
+          'Opening for glass',
+          'Closing for glass',
+          'Clay filling',
+          'Water tape remove',
+        ].includes(s.name))
+        .map((s: any) => s.id)
+    )
+    const isGlassItem = (item: any) =>
+      (item.service_ids || []).some((id: string) => glassServiceIds.has(id))
 
     setPrevStockMap(new Map((prevStockData || []).map((s: any) => [s.technician_id, s])))
     setPreviousAssignedItems(prevAssignedItems)
@@ -172,12 +184,12 @@ export default function DailyTechnicianStockPage() {
     if (itemsError) {
       console.error(itemsError.message)
     } else {
-      assignedToday = (itemsData || []).map(processItem)
+      assignedToday = (itemsData || []).filter((item: any) => !isGlassItem(item)).map(processItem)
     }
     setDateItems(assignedToday)
 
     if (carriedError) console.error(carriedError.message)
-    const carriedOver = (carriedData || []).map(processItem)
+    const carriedOver = (carriedData || []).filter((item: any) => !isGlassItem(item)).map(processItem)
 
     const combined = [...assignedToday, ...carriedOver].sort((a, b) => {
       const byTech = (a.technicians_vendors?.name || '').localeCompare(b.technicians_vendors?.name || '')
