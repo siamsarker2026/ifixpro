@@ -48,6 +48,9 @@ export default function RepairReceivePage() {
   const [glassServiceId, setGlassServiceId] = useState('')
   const [glassStatus, setGlassStatus] = useState(GLASS_STATUSES[0])
   const [glassRemoveMode, setGlassRemoveMode] = useState(false)
+  const [glassLiveCount, setGlassLiveCount] = useState<number | null>(null)
+  const glassScanQueueRef = useRef<string[]>([])
+  const glassScanningRef = useRef(false)
 
   // "Receiving for" lets you catch up on a day you didn't finish scanning,
   // without it silently falling into whichever day you happen to scan on.
@@ -74,6 +77,45 @@ export default function RepairReceivePage() {
     fetchOpenDates()
     fetchGlassTechnicians()
   }, [])
+
+  useEffect(() => {
+    if (teamMode !== 'glass' || !glassTechnicianId || glassServices.length === 0) {
+      setGlassLiveCount(null)
+      return
+    }
+    let cancelled = false
+    async function loadGlassCount() {
+      const day = getDubaiDateStr()
+      const start = new Date(`${day}T00:00:00+04:00`).toISOString()
+      const end = new Date(`${day}T00:00:00+04:00`)
+      end.setDate(end.getDate() + 1)
+      const glassIds = new Set(glassServices.map(s => s.id))
+      let from = 0
+      let total = 0
+      while (!cancelled) {
+        const { data, error } = await supabase
+          .from('repair_request_items')
+          .select('id,service_ids')
+          .eq('technician_id', glassTechnicianId)
+          .gte('received_at', start)
+          .lt('received_at', end.toISOString())
+          .order('id')
+          .range(from, from + 999)
+        if (error) {
+          if (!cancelled) setGlassLiveCount(null)
+          return
+        }
+        total += (data || []).filter(row =>
+          (row.service_ids || []).some((id: string) => glassIds.has(id))
+        ).length
+        if (!data || data.length < 1000) break
+        from += 1000
+      }
+      if (!cancelled) setGlassLiveCount(total)
+    }
+    loadGlassCount()
+    return () => { cancelled = true }
+  }, [teamMode, glassTechnicianId, glassServices, recentProcessed])
 
   async function fetchServices() {
     let { data } = await supabase.from('services').select('id, name, status_mapping, is_active')
@@ -166,11 +208,10 @@ export default function RepairReceivePage() {
     if (!cleanImei) return
 
     if (teamMode === 'glass') {
-      if (glassRemoveMode) {
-        await removeGlassScan(cleanImei)
-        return
-      }
-      await submitGlassScan(cleanImei)
+      setImeiInput('')
+      setTimeout(() => inputRef.current?.focus(), 0)
+      glassScanQueueRef.current.push(cleanImei)
+      void processGlassQueue()
       return
     }
 
@@ -203,6 +244,22 @@ export default function RepairReceivePage() {
     }
 
     enqueueReceive(cleanImei)
+  }
+
+  async function processGlassQueue() {
+    if (glassScanningRef.current) return
+    glassScanningRef.current = true
+    try {
+      while (glassScanQueueRef.current.length > 0) {
+        const imei = glassScanQueueRef.current.shift()
+        if (!imei) continue
+        if (glassRemoveMode) await removeGlassScan(imei)
+        else await submitGlassScan(imei)
+      }
+    } finally {
+      glassScanningRef.current = false
+      setTimeout(() => inputRef.current?.focus(), 0)
+    }
   }
 
   async function removeGlassScan(cleanImei: string) {
@@ -261,6 +318,7 @@ export default function RepairReceivePage() {
       services: [glassServices.find(s => s.id === glassServiceId)?.name || 'Glass'],
       time: new Date().toLocaleTimeString(),
     }, ...prev.slice(0, 9)])
+    setGlassLiveCount(count => count === null ? count : Math.max(0, count - 1))
     playSuccess()
   }
 
@@ -276,16 +334,44 @@ export default function RepairReceivePage() {
       return
     }
 
-    let device: { model: any; gb: any; color: any } | null = null
-    try {
-      const res = await fetch(`/api/device?imei=${cleanImei}`)
-      const result = await res.json()
-      if (result.success && result.device) {
-        device = { model: result.device.model, gb: result.device.gb, color: result.device.color }
-      }
-    } catch {
-      /* Device details are optional for direct Glass logging. */
+    const { data: existingRows, error: existingError } = await supabase
+      .from('repair_request_items')
+      .select('id,current_status,service_ids')
+      .eq('imei', cleanImei)
+      .limit(50)
+
+    if (existingError) {
+      playError()
+      alert(`Could not check duplicate IMEI: ${existingError.message}`)
+      return
     }
+
+    const pendingStatus = (status: unknown) =>
+      ['Assigned', 'Pending', 'Queued'].includes(String(status || '').trim())
+    if ((existingRows || []).some(row => pendingStatus(row.current_status))) {
+      playError()
+      alert('IMEI has Pending/Assigned status and cannot be scanned for Glass.')
+      return
+    }
+
+    const duplicateGlass = (existingRows || []).some(row =>
+      String(row.current_status || '').trim() === glassStatus &&
+      (row.service_ids || []).includes(glassServiceId)
+    )
+    if (duplicateGlass) {
+      playError()
+      alert('Duplicate IMEI: it is already recorded for this Glass service and status.')
+      return
+    }
+
+    const devicePromise = fetch(`/api/device?imei=${cleanImei}`)
+      .then(async res => {
+        const result = await res.json()
+        return result.success && result.device
+          ? { model: result.device.model, gb: result.device.gb, color: result.device.color }
+          : null
+      })
+      .catch(() => null)
 
     const { data: authData } = await supabase.auth.getUser()
     const user = authData.user
@@ -295,9 +381,9 @@ export default function RepairReceivePage() {
         technician_id: glassTechnicianId,
         service_ids: [glassServiceId],
         imei: cleanImei,
-        model: device?.model || '',
-        storage_gb: device?.gb || '',
-        color: device?.color || '',
+        model: '',
+        storage_gb: '',
+        color: '',
         current_status: glassStatus,
         assigned_by: user?.id || null,
         received_at: new Date().toISOString(),
@@ -311,6 +397,15 @@ export default function RepairReceivePage() {
       alert(`Glass scan failed: ${error.message}`)
       return
     }
+
+    void devicePromise.then(async device => {
+      if (device && inserted?.id) {
+        await supabase
+          .from('repair_request_items')
+          .update({ model: device.model || '', storage_gb: device.gb || '', color: device.color || '' })
+          .eq('id', inserted.id)
+      }
+    })
 
     if (inserted?.id) {
       await supabase.from('repair_history_events').insert({
@@ -334,6 +429,7 @@ export default function RepairReceivePage() {
       services: [service],
       time: new Date().toLocaleTimeString(),
     }, ...prev.slice(0, 9)])
+    setGlassLiveCount(count => count === null ? 1 : count + 1)
     setImeiInput('')
     playSuccess()
   }
@@ -741,6 +837,12 @@ export default function RepairReceivePage() {
               {GLASS_STATUSES.map(status => <option key={status} value={status}>{status}</option>)}
             </select>
           </label>
+          <div className="md:col-span-3 text-sm rounded-lg border border-slate-200 bg-slate-50 px-4 py-3 flex items-center justify-between">
+            <span className="font-semibold text-slate-700">Selected Glass technician total today</span>
+            <span className="text-lg font-bold font-mono text-slate-900">
+              {glassLiveCount === null ? '—' : glassLiveCount}
+            </span>
+          </div>
           <div className="text-sm text-gray-700 space-y-1">
             <span className="font-semibold block">Glass Action</span>
             <button
