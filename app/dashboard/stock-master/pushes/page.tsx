@@ -34,6 +34,30 @@ const fmt = (iso: string | null) =>
 const time = (iso: string) =>
   new Date(iso).toLocaleTimeString('en-GB', { timeZone: 'Asia/Dubai', hour: '2-digit', minute: '2-digit', second: '2-digit' })
 
+async function fetchExportDevices(from: string, to: string, onCount: (count: number) => void) {
+  const devices = new Map<string, ExportDevice>()
+  let offset = 0
+  while (true) {
+    const params = new URLSearchParams({ from, to, offset: String(offset) })
+    const res = await fetch(`/api/drfone/pushes/export?${params}`, { cache: 'no-store' })
+    const json = await res.json()
+    if (!res.ok) throw new Error(json.error || 'Could not load devices for export.')
+    if (!Array.isArray(json.devices)) {
+      throw new Error('Device export is unavailable on the server. Deploy the latest Dr.Fone Pushes changes and try again.')
+    }
+
+    for (const device of json.devices as ExportDevice[]) {
+      if (!devices.has(device.imei)) devices.set(device.imei, device)
+    }
+    onCount(devices.size)
+    if (json.done) return [...devices.values()]
+    if (!Number.isSafeInteger(json.nextOffset) || json.nextOffset <= offset) {
+      throw new Error('Export stopped because the server returned an invalid page.')
+    }
+    offset = json.nextOffset
+  }
+}
+
 const REFRESH_INTERVAL_MS = 5 * 60_000
 const IDLE_TIMEOUT_MS = 10 * 60_000
 
@@ -63,8 +87,6 @@ export default function DrfonePushesPage() {
   const [loading, setLoading] = useState(true)
   const [station, setStation] = useState<string | null>(null)
   const [showTests, setShowTests] = useState(false)
-  const [exportFrom, setExportFrom] = useState('')
-  const [exportTo, setExportTo] = useState('')
   const [exporting, setExporting] = useState(false)
   const [exportCount, setExportCount] = useState(0)
   const [exportError, setExportError] = useState('')
@@ -90,8 +112,6 @@ export default function DrfonePushesPage() {
       setData(json)
       if (!d) {
         setDate(json.date)
-        setExportFrom(json.date)
-        setExportTo(json.date)
       }
     } catch (e: unknown) {
       setError(e instanceof Error ? e.message : 'Could not load')
@@ -125,8 +145,6 @@ export default function DrfonePushesPage() {
   const pick = (d: string) => {
     setDate(d)
     setStation(null)
-    setExportFrom(d)
-    setExportTo(d)
     setLoading(true)
     load(d)
   }
@@ -136,39 +154,45 @@ export default function DrfonePushesPage() {
   }
   const yesterday = data ? new Date(new Date(`${data.today}T00:00:00Z`).getTime() - 86_400_000).toISOString().slice(0, 10) : ''
 
-  async function exportExcel() {
+  async function exportSelectedDate() {
+    if (!date) return
     setExportError('')
-    if (!exportFrom || !exportTo || exportFrom > exportTo) {
-      setExportError('Choose a valid date range with From on or before To.')
-      return
-    }
-
     setExporting(true)
     setExportCount(0)
     try {
-      const devices = new Map<string, ExportDevice>()
-      let offset = 0
-      while (true) {
-        const params = new URLSearchParams({ from: exportFrom, to: exportTo, offset: String(offset) })
-        const res = await fetch(`/api/drfone/pushes/export?${params}`, { cache: 'no-store' })
-        const json = await res.json()
-        if (!res.ok) throw new Error(json.error || 'Could not load devices for export.')
-        if (!Array.isArray(json.devices)) {
-          throw new Error('Device export is unavailable on the server. Deploy the latest Dr.Fone Pushes changes and try again.')
+      const devices = (await fetchExportDevices(date, date, setExportCount))
+        .filter(device => !device.is_test)
+      const grouped = new Map<string, { tester: string; model: string; gb: string; grade: string; qty: number }>()
+      for (const device of devices) {
+        const row = {
+          tester: device.tester_name?.trim() || '(no tester name)',
+          model: device.model || '',
+          gb: device.gb || '',
+          grade: device.grade || '',
         }
-
-        for (const device of json.devices as ExportDevice[]) {
-          if (!devices.has(device.imei)) devices.set(device.imei, device)
-        }
-        setExportCount(devices.size)
-        if (json.done) break
-        if (!Number.isSafeInteger(json.nextOffset) || json.nextOffset <= offset) {
-          throw new Error('Export stopped because the server returned an invalid page.')
-        }
-        offset = json.nextOffset
+        const key = JSON.stringify([row.tester, row.model, row.gb, row.grade])
+        const existing = grouped.get(key)
+        if (existing) existing.qty++
+        else grouped.set(key, { ...row, qty: 1 })
       }
 
-      const rows = [...devices.values()].map(d => ({
+      const rows = [...grouped.values()]
+        .sort((a, b) =>
+          a.tester.localeCompare(b.tester) ||
+          a.model.localeCompare(b.model) ||
+          a.gb.localeCompare(b.gb) ||
+          a.grade.localeCompare(b.grade)
+        )
+        .map(row => ({
+          'Tester/Station': row.tester,
+          Model: row.model,
+          GB: row.gb,
+          Grade: row.grade,
+          Qty: row.qty,
+        }))
+      if (rows.length === 0) throw new Error('No tested real phones found for the selected date.')
+
+      const details = devices.map(d => ({
         'Pushed at (Dubai)': fmt(d.pushed_at), IMEI: d.imei, 'IMEI 2': d.imei2,
         Model: d.model, 'Model No': d.model_no, GB: d.gb, Color: d.color, Carrier: d.carrier,
         Serial: d.serial, Firmware: d.firmware, Version: d.version, OS: d.os,
@@ -179,19 +203,15 @@ export default function DrfonePushesPage() {
         'MDM Lock': d.mdm_lock, Grade: d.grade, Tester: d.tester_name,
         'Test time': fmt(d.test_time), 'SIM Lock': d.sim_lock,
         Customer: d.customer_name, 'Invoice No': d.invoice_no, Comments: d.comments,
-        Status: d.is_test ? 'Test' : d.is_new ? 'New' : 'Updated',
+        Status: d.is_new ? 'New' : 'Updated',
       }))
-      if (rows.length === 0) {
-        throw new Error('No pushed devices found in the selected date range.')
-      }
 
-      const ws = XLSX.utils.json_to_sheet(rows)
       const wb = XLSX.utils.book_new()
-      XLSX.utils.book_append_sheet(wb, ws, 'Pushed devices')
-      const suffix = exportFrom === exportTo ? exportFrom : `${exportFrom}_to_${exportTo}`
-      XLSX.writeFile(wb, `DrFone_pushes_${suffix}.xlsx`)
+      XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(rows), 'Summary')
+      XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(details), 'Full details')
+      XLSX.writeFile(wb, `DrFone_pushes_${date}.xlsx`)
     } catch (e: unknown) {
-      setExportError(e instanceof Error ? e.message : 'Could not export devices.')
+      setExportError(e instanceof Error ? e.message : 'Could not export the selected date.')
     } finally {
       setExporting(false)
     }
@@ -284,16 +304,10 @@ export default function DrfonePushesPage() {
                 </label>
               )}
               <div className="ml-auto flex gap-2">
-                <label className="flex items-center gap-1 text-xs text-gray-600">
-                  From <input type="date" value={exportFrom} max={data.today} onChange={e => setExportFrom(e.target.value)} className="border rounded px-1.5 py-1" />
-                </label>
-                <label className="flex items-center gap-1 text-xs text-gray-600">
-                  To <input type="date" value={exportTo} max={data.today} onChange={e => setExportTo(e.target.value)} className="border rounded px-1.5 py-1" />
-                </label>
-                <button onClick={exportExcel} disabled={exporting || !exportFrom || !exportTo} className="px-3 py-1.5 bg-green-600 text-white rounded text-xs font-bold disabled:opacity-40">
+                <button onClick={exportSelectedDate} disabled={exporting || !date} className="px-3 py-1.5 bg-green-600 text-white rounded text-xs font-bold disabled:opacity-40">
                   {exporting
                     ? `Exporting... ${exportCount.toLocaleString()} devices`
-                    : 'Export full range'}
+                    : 'Export selected date'}
                 </button>
                 <span className="self-center text-xs text-gray-500">Auto-refreshes every 5 minutes while active</span>
                 <button onClick={() => { setLoading(true); load(date) }} className="px-3 py-1.5 border rounded text-xs font-bold hover:bg-gray-50">↻ Refresh</button>
@@ -302,7 +316,7 @@ export default function DrfonePushesPage() {
 
             {exportError && <p className="px-4 py-2 text-sm text-red-700 bg-red-50 border-b">{exportError}</p>}
             <p className="px-4 py-2 text-xs text-gray-500 border-b">
-              Showing the latest {data.latest.length} devices of the day{station ? ' (this station only)' : ''}. Counts above include everything. Export includes every unique device in the selected date range.
+              Showing the latest {data.latest.length} devices of the day{station ? ' (this station only)' : ''}. Counts above include everything. Export includes all real phones tested on the selected date.
             </p>
             <div className="overflow-x-auto">
               {loading ? (

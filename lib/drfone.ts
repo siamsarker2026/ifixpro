@@ -86,6 +86,21 @@ export function parseTime(value: string | null | undefined): number | null {
   return Number.isNaN(ms) ? null : ms
 }
 
+export function isTestImei(imei: string): boolean {
+  if (!/^\d{15}$/.test(imei) || /0{8,}/.test(imei)) return true
+
+  let sum = 0
+  for (let index = 0; index < imei.length; index++) {
+    let digit = Number(imei[index])
+    if ((index + 1) % 2 === 0) {
+      digit *= 2
+      if (digit > 9) digit -= 9
+    }
+    sum += digit
+  }
+  return sum % 10 !== 0
+}
+
 // One request can carry the same IMEI more than once (retests). Keep the newest.
 export function newestPerImei(rows: DeviceRow[]): DeviceRow[] {
   const byImei = new Map<string, DeviceRow>()

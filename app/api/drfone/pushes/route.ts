@@ -2,6 +2,7 @@ import { NextResponse, type NextRequest } from 'next/server'
 import { createClient } from '@supabase/supabase-js'
 import { getCallerAccess } from '@/lib/serverAccess'
 import { canAccessModule } from '@/lib/modules'
+import { isTestImei } from '@/lib/drfone'
 
 // GET /api/drfone/pushes?date=YYYY-MM-DD
 // For the Dr.Fone Pushes page: daily counts, the push log for one day, and the
@@ -103,7 +104,7 @@ async function build(today: string, asked: string): Promise<NextResponse> {
       ...d,
       pushed_at: pushedAt.get(d.imei),
       is_new: Math.abs(new Date(d.created_at).getTime() - new Date(pushedAt.get(d.imei)!).getTime()) < 120_000,
-      is_test: /0{8,}/.test(d.imei) || /^ABCDEFGH/i.test(String(d.serial || '')),
+      is_test: isTestImei(d.imei),
     }))
       .sort((a, b) => String(b.pushed_at).localeCompare(String(a.pushed_at)))
   }

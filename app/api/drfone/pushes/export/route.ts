@@ -2,6 +2,7 @@ import { NextResponse, type NextRequest } from 'next/server'
 import { createClient } from '@supabase/supabase-js'
 import { getCallerAccess } from '@/lib/serverAccess'
 import { canAccessModule } from '@/lib/modules'
+import { isTestImei } from '@/lib/drfone'
 
 export const runtime = 'nodejs'
 export const dynamic = 'force-dynamic'
@@ -111,7 +112,7 @@ export async function GET(request: NextRequest) {
       ...device,
       pushed_at: pushedAtForDevice,
       is_new: Math.abs(new Date(device.created_at).getTime() - new Date(pushedAtForDevice).getTime()) < 120_000,
-      is_test: /0{8,}/.test(device.imei) || /^ABCDEFGH/i.test(String(device.serial || '')),
+      is_test: isTestImei(device.imei),
     })
   }
 
