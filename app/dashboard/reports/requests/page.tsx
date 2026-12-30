@@ -6,6 +6,7 @@ import * as XLSX from 'xlsx'
 import jsPDF from 'jspdf'
 import autoTable from 'jspdf-autotable'
 import { repairStatusAsOf } from '@/lib/repairWorkflow'
+import { fetchReportPages, isStockVerificationCurrent, openingCountsByTechnician, reportOpening } from '@/lib/repairReport'
 
 // Asia/Dubai is a fixed UTC+4 offset (no DST), so the day boundary in Dubai
 // local time can be computed as a constant offset from UTC without a TZ lib.
@@ -30,9 +31,6 @@ export default function DailyTechnicianStockPage() {
   const [selectedDate, setSelectedDate] = useState<string>(new Date().toISOString().split('T')[0])
   const [technicians, setTechnicians] = useState<any[]>([])
   const [stockRecords, setStockRecords] = useState<any[]>([])
-  const [prevStockMap, setPrevStockMap] = useState<Map<string, any>>(new Map())
-  const [previousAssignedItems, setPreviousAssignedItems] = useState<any[]>([])
-  const [previousReceivedItems, setPreviousReceivedItems] = useState<any[]>([])
   const [dateItems, setDateItems] = useState<any[]>([])
   const [loading, setLoading] = useState(true)
   // True only until the first successful fetch — after that, refetches
@@ -76,7 +74,7 @@ export default function DailyTechnicianStockPage() {
     const [
       { data: techData, error: techError },
       { data: profilesData },
-      { data: servicesData },
+      { data: servicesData, error: servicesError },
       stockRead,
       { data: itemsData, error: itemsError },
       { data: carriedData, error: carriedError }
@@ -85,30 +83,45 @@ export default function DailyTechnicianStockPage() {
       supabase.from('profiles').select('*'),
       supabase.from('services').select('id, name'),
       fetch(`/api/reports/requests/stock-verification?date=${encodeURIComponent(selectedDate)}&prev=${encodeURIComponent(prevDate)}`, { cache: 'no-store' })
-        .then(async res => ({ ok: res.ok, ...(await res.json().catch(() => ({}))) })),
-      supabase.from('repair_request_items').select(itemColumns).gte('created_at', startISO).lt('created_at', endISO),
+        .then(async res => {
+          const result = await res.json()
+          if (!res.ok) return { ok: false as const, error: result.error || 'Could not load stock records' }
+          if (!Array.isArray(result.today)) return { ok: false as const, error: 'Invalid stock records returned by the server' }
+          return { ok: true as const, today: result.today }
+        })
+        .catch(error => ({ ok: false as const, error: error instanceof Error ? error.message : 'Could not load stock records' })),
+      fetchReportPages((from, to) => supabase.from('repair_request_items').select(itemColumns)
+        .gte('created_at', startISO).lt('created_at', endISO).order('id').range(from, to)),
       // Carried over: assigned BEFORE this day and still with the technician
       // when the day started (never received, or received on/after the day
       // started).
-      supabase.from('repair_request_items').select(itemColumns)
+      fetchReportPages((from, to) => supabase.from('repair_request_items').select(itemColumns)
         .lt('created_at', startISO)
         .or(`received_at.is.null,received_at.gte.${startISO}`)
+        .order('id').range(from, to))
     ])
 
-    const prevStockData = stockRead.ok ? stockRead.previous || [] : []
     const stockData = stockRead.ok ? stockRead.today || [] : []
-    const prevAssignedItems = stockRead.ok ? stockRead.previousAssignedItems || [] : []
-    const prevReceivedItems = stockRead.ok ? stockRead.previousReceivedItems || [] : []
     const stockError = stockRead.ok ? null : { message: stockRead.error || 'Could not load stock records' }
 
-    if (techError) {
-      setErrorMsg(techError.message)
+    const initialError = techError || servicesError
+    if (initialError) {
+      setErrorMsg(initialError.message)
       setLoading(false)
       setInitialLoading(false)
       return null
     }
     if (itemsError || carriedError) {
       setErrorMsg(`Could not load repair request items: ${(itemsError || carriedError)?.message}`)
+      setLoading(false)
+      setInitialLoading(false)
+      return null
+    }
+    if (stockError) {
+      setErrorMsg(stockError.message)
+      setDateItems([])
+      setListItems([])
+      setStockRecords([])
       setLoading(false)
       setInitialLoading(false)
       return null
@@ -144,13 +157,6 @@ export default function DailyTechnicianStockPage() {
     const isGlassItem = (item: any) =>
       (item.service_ids || []).some((id: string) => glassServiceIds.has(id))
 
-    setPrevStockMap(new Map((prevStockData || []).map((s: any) => [s.technician_id, s])))
-    setPreviousAssignedItems(prevAssignedItems)
-    setPreviousReceivedItems(prevReceivedItems)
-
-    if (stockError) {
-      setErrorMsg(stockError.message)
-    }
     setStockRecords(stockData || [])
 
     const endMs = new Date(endISO).getTime()
@@ -214,6 +220,7 @@ export default function DailyTechnicianStockPage() {
 
   const startMs = new Date(getDubaiDayRangeUTC(selectedDate).startISO).getTime()
   const endMs = new Date(getDubaiDayRangeUTC(selectedDate).endISO).getTime()
+  const openingCounts = openingCountsByTechnician(listItems, startMs)
   const receivedStatusCounts = new Map<string, Record<string, number>>()
   listItems.forEach(item => {
     const receivedMs = item.received_at_asof ? new Date(item.received_at_asof).getTime() : NaN
@@ -227,31 +234,9 @@ export default function DailyTechnicianStockPage() {
   const isDayLocked = stockRecords.length > 0 && stockRecords.every(s => s.locked_at !== null)
 
   const rowsWithMetrics = technicians.map(tech => {
-    const prevStock = prevStockMap.get(tech.id)
-    const prevAssignedCount = previousAssignedItems.filter(item =>
-      item.technician_id === tech.id && item.created_at
-    ).length
-    const prevAssignedFallback = prevStock?.newly_given || 0
-    const prevGiven = prevAssignedCount > 0 ? prevAssignedCount : prevAssignedFallback
-    const prevCompleted = previousReceivedItems.filter(item =>
-      item.technician_id === tech.id &&
-      item.received_at &&
-      item.current_status &&
-      item.current_status !== 'Assigned'
-    ).length
-    const prevCompletedFallback = prevStock
-      ? (prevStock.repaired || 0) + (prevStock.reworked || 0) + (prevStock.opened || 0) +
-        (prevStock.checked || 0) + (prevStock.closed || 0) + (prevStock.rejected_return || 0)
-      : 0
-    const completedForCarry = prevCompleted > 0 ? prevCompleted : prevCompletedFallback
-    const calculatedPrevPending = prevStock
-      ? Math.max(0, (prevStock.opening_pending || 0) + prevGiven - completedForCarry)
-      : 0
-    const defaultOpening = prevStock ? calculatedPrevPending : 0
-
     const stock = stockMap.get(tech.id) || {
       id: null,
-      opening_pending: defaultOpening,
+      opening_pending: 0,
       newly_given: 0,
       repaired: 0,
       reworked: 0,
@@ -272,7 +257,7 @@ export default function DailyTechnicianStockPage() {
     const closed = receivedCounts.Closed ? receivedCounts.Closed : (stock.closed || 0)
     const rejected = receivedCounts.Rejected ? receivedCounts.Rejected : (stock.rejected_return || 0)
 
-    const openingPending = prevStock ? defaultOpening : (stock.opening_pending || 0)
+    const openingPending = reportOpening(!!stock.locked_at, stock.opening_pending, openingCounts.get(tech.id) || 0)
     const completedCount = repaired + reworked + opened + checked + closed + rejected
 
     const newlyGiven = stock.newly_given > 0 ? stock.newly_given : (assignedItemCounts.get(tech.id) || 0)
@@ -296,6 +281,7 @@ export default function DailyTechnicianStockPage() {
       newly_given: newlyGiven,
       totalGiven,
       closing_pending: pending,
+      physical_verified: isStockVerificationCurrent(stock, openingPending, newlyGiven, pending),
       isRequired
     }
   })
@@ -338,7 +324,7 @@ export default function DailyTechnicianStockPage() {
   }, { given: 0, repaired: 0, reworked: 0, opened: 0, checked: 0, closed: 0, rejected: 0, pending: 0 })
 
   async function toggleVerification(techId: string, stockRecordId: string | null, currentStatus: boolean, calculatedGiven: number, calculatedPending: number, calculatedOpening: number) {
-    if (isDayLocked) return
+    if (isDayLocked || loading || errorMsg) return
 
     const newStatus = !currentStatus
     const res = await fetch('/api/reports/requests/stock-verification', {
@@ -377,7 +363,7 @@ export default function DailyTechnicianStockPage() {
   }
 
   async function saveOtherWork(row: any) {
-    if (isDayLocked) return
+    if (isDayLocked || loading || errorMsg) return
     const stored = (row.other_work ?? '').trim()
     const text = (otherWorkDraft[row.id] ?? stored).trim()
     if (text === stored) {
@@ -416,7 +402,7 @@ export default function DailyTechnicianStockPage() {
   }
 
   async function handleLockDay() {
-    if (!allRequiredMatched) return
+    if (!allRequiredMatched || loading || errorMsg) return
     if (!confirm(`Are you sure you want to permanently lock the daily stock and verification records for ${selectedDate}?`)) return
 
     const res = await fetch('/api/reports/requests/stock-verification', {
@@ -570,7 +556,7 @@ export default function DailyTechnicianStockPage() {
         <div className="flex flex-wrap items-center gap-3">
           <button
             onClick={exportToExcel}
-            disabled={loading}
+            disabled={loading || !!errorMsg}
             className="px-3 py-2 text-xs font-bold bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg shadow cursor-pointer disabled:opacity-50"
           >
             Export Excel (IMEI Details)
@@ -628,7 +614,7 @@ export default function DailyTechnicianStockPage() {
           <span className="font-mono">{matchedCount} / {requiredTechs.length} Required Technicians Matched</span>
           {!isDayLocked && (
             <button
-              disabled={!allRequiredMatched || loading}
+              disabled={!allRequiredMatched || loading || !!errorMsg}
               onClick={handleLockDay}
               className={`px-4 py-2 rounded-lg text-xs font-bold transition-all ${
                 allRequiredMatched
@@ -680,7 +666,7 @@ export default function DailyTechnicianStockPage() {
                   <td className="p-4 text-center">
                     {row.isRequired ? (
                       <button
-                        disabled={isDayLocked || loading}
+                        disabled={isDayLocked || loading || !!errorMsg}
                         onClick={() => toggleVerification(row.id, row.stock_record_id, row.physical_verified, row.newly_given, row.closing_pending, row.opening_pending)}
                         className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer ${
                           row.physical_verified
@@ -701,7 +687,7 @@ export default function DailyTechnicianStockPage() {
                       onChange={(e) => setOtherWorkDraft(prev => ({ ...prev, [row.id]: e.target.value }))}
                       onBlur={() => saveOtherWork(row)}
                       onKeyDown={(e) => { if (e.key === 'Enter') e.currentTarget.blur() }}
-                      disabled={isDayLocked || loading}
+                      disabled={isDayLocked || loading || !!errorMsg}
                       placeholder="e.g. 20 pcs Glue remove + 70 pcs clay"
                       maxLength={300}
                       className="w-64 px-2 py-1.5 text-xs border rounded-md font-normal text-slate-800 placeholder:text-gray-300 focus:outline-none focus:ring-2 focus:ring-slate-900 disabled:bg-gray-50 disabled:text-gray-500"
