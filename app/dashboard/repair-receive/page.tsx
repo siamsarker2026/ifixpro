@@ -3,6 +3,7 @@
 import { useState, useRef, useEffect } from 'react'
 import { supabase } from '@/lib/supabase'
 import { playSuccess, playError, playWarning } from '@/lib/sounds'
+import { glassScanDecision } from '@/lib/glassDuplicateCheck'
 
 // Short numeric tag (e.g. 102) used at assignment for a phone with no readable
 // IMEI. Real IMEIs are 15 digits, so the two can never be confused.
@@ -334,34 +335,35 @@ export default function RepairReceivePage() {
       return
     }
 
-    const { data: existingRows, error: existingError } = await supabase
-      .from('repair_request_items')
-      .select('id,current_status,service_ids')
-      .eq('imei', cleanImei)
-      .limit(50)
-
-    if (existingError) {
-      playError()
-      alert(`Could not check duplicate IMEI: ${existingError.message}`)
-      return
+    const existingRows: { current_status: string | null; service_ids: string[] | null }[] = []
+    let offset = 0
+    while (true) {
+      const { data, error } = await supabase
+        .from('repair_request_items')
+        .select('current_status,service_ids')
+        .eq('imei', cleanImei)
+        .order('id')
+        .range(offset, offset + 999)
+      if (error) {
+        playError()
+        alert(`Could not check duplicate IMEI: ${error.message}`)
+        return
+      }
+      existingRows.push(...(data || []))
+      if (!data || data.length < 1000) break
+      offset += data.length
     }
 
-    const pendingStatus = (status: unknown) =>
-      ['Assigned', 'Pending', 'Queued'].includes(String(status || '').trim())
-    if ((existingRows || []).some(row => pendingStatus(row.current_status))) {
+    const decision = glassScanDecision(existingRows, glassStatus, glassServiceId)
+    if (decision === 'pending') {
       playError()
       alert('IMEI has Pending/Assigned status and cannot be scanned for Glass.')
       return
     }
 
-    const duplicateGlass = (existingRows || []).some(row =>
-      String(row.current_status || '').trim() === glassStatus &&
-      (row.service_ids || []).includes(glassServiceId)
-    )
-    if (duplicateGlass) {
-      playError()
-      alert('Duplicate IMEI: it is already recorded for this Glass service and status.')
-      return
+    if (decision === 'duplicate') {
+      playWarning()
+      if (!window.confirm('This IMEI is already recorded for this Glass service and status. Add it again?')) return
     }
 
     const devicePromise = fetch(`/api/device?imei=${cleanImei}`)
