@@ -1,7 +1,8 @@
 'use client'
 
-import { useState, useEffect, useMemo } from 'react'
+import { useState, useEffect, useMemo, useRef } from 'react'
 import { supabase } from '@/lib/supabase'
+import { GLASS_STATUSES, glassCountsWithManual, isManualGlassStatus, parseGlassManualQuantity, type ManualGlassStatus } from '@/lib/glassEfficiency'
 import * as XLSX from 'xlsx'
 import jsPDF from 'jspdf'
 import autoTable, { type CellHookData } from 'jspdf-autotable'
@@ -62,7 +63,20 @@ function manualToText(rec: any) {
 
 const NO_TECH = '__none'
 const GLASS_SERVICE_NAMES = ['Opening for glass', 'Closing for glass', 'Clay filling', 'Water tape remove']
-const GLASS_STATUSES = ['Closed', 'Open', 'Clay Done', 'Water Tape Remove Done']
+type GlassManualQuantities = Record<string, Partial<Record<ManualGlassStatus, number>>>
+type GlassManualRow = { technician_id: string; status: ManualGlassStatus; quantity: number }
+
+async function fetchGlassManual(date: string): Promise<{ rows: GlassManualRow[]; error: string | null }> {
+  try {
+    const response = await fetch(`/api/reports/efficiency/glass-manual?date=${encodeURIComponent(date)}`, { cache: 'no-store' })
+    const result = await response.json()
+    if (!response.ok) return { rows: [], error: result.error || 'Could not load Glass manual quantities.' }
+    if (!Array.isArray(result.rows)) return { rows: [], error: 'Invalid Glass manual quantities returned by the server.' }
+    return { rows: result.rows, error: null }
+  } catch (error) {
+    return { rows: [], error: error instanceof Error ? error.message : 'Could not load Glass manual quantities.' }
+  }
+}
 
 export default function DailyWorkEfficiencyPage() {
   const [selectedDate, setSelectedDate] = useState<string>(dubaiToday())
@@ -83,16 +97,19 @@ export default function DailyWorkEfficiencyPage() {
   const [glassItems, setGlassItems] = useState<any[]>([])
   const [glassListTechnician, setGlassListTechnician] = useState('ALL')
   const [glassListStatus, setGlassListStatus] = useState('ALL')
-
-  useEffect(() => {
-    setEffDraft({})
-    fetchData()
-  }, [selectedDate])
+  const [glassManual, setGlassManual] = useState<GlassManualQuantities>({})
+  const [glassDraft, setGlassDraft] = useState<Record<string, string>>({})
+  const [glassManualReady, setGlassManualReady] = useState(false)
+  const [glassManualError, setGlassManualError] = useState('')
+  const [glassSaving, setGlassSaving] = useState(false)
+  const selectedDateRef = useRef(selectedDate)
 
   async function fetchData() {
     setLoading(true)
     setErrorMsg('')
     setManualSetupMsg('')
+    setGlassManualReady(false)
+    setGlassManualError('')
     const { startISO, endISO } = getDubaiDayRangeUTC(selectedDate)
 
     const [
@@ -102,7 +119,8 @@ export default function DailyWorkEfficiencyPage() {
       receivedRes,
       pendingRes,
       stockRes,
-      effRes
+      effRes,
+      glassManualRes
     ] = await Promise.all([
       supabase.from('technicians_vendors').select('id, name, type').order('name', { ascending: true }),
       supabase.from('services').select('id, name'),
@@ -124,15 +142,32 @@ export default function DailyWorkEfficiencyPage() {
           .order('id').range(from, to)
       ),
       supabase.from('daily_technician_stock').select('technician_id, other_work').eq('stock_date', selectedDate),
-      supabase.from('daily_efficiency').select('*').eq('work_date', selectedDate)
+      supabase.from('daily_efficiency').select('*').eq('work_date', selectedDate),
+      fetchGlassManual(selectedDate)
     ])
 
+    if (selectedDateRef.current !== selectedDate) return
     const firstError = techRes.error || servicesRes.error || receivedRes.error || pendingRes.error
     if (firstError) {
       setErrorMsg(firstError.message)
       setLoading(false)
       setInitialLoading(false)
       return
+    }
+
+    const invalidGlassRow = glassManualRes.rows.some(row =>
+      !isManualGlassStatus(row.status) || !Number.isInteger(row.quantity) || row.quantity < 0)
+    if (glassManualRes.error || invalidGlassRow) {
+      setGlassManual({})
+      setGlassManualError(`${glassManualRes.error || 'Invalid Glass manual quantities returned by the server.'} Showing scanned counts only; manual quantities and Glass export are unavailable.`)
+    } else {
+      const quantities: GlassManualQuantities = {}
+      glassManualRes.rows.forEach(row => {
+        quantities[row.technician_id] ||= {}
+        quantities[row.technician_id][row.status] = row.quantity
+      })
+      setGlassManual(quantities)
+      setGlassManualReady(true)
     }
 
     setTechnicians(techRes.data || [])
@@ -170,6 +205,12 @@ export default function DailyWorkEfficiencyPage() {
     setLoading(false)
     setInitialLoading(false)
   }
+
+  useEffect(() => {
+    setEffDraft({})
+    setGlassDraft({})
+    fetchData()
+  }, [selectedDate])
 
   const pivot = useMemo(() => {
     const serviceName = new Map<string, string>(services.map((s: any) => [s.id, s.name]))
@@ -273,14 +314,16 @@ export default function DailyWorkEfficiencyPage() {
   const glassRows = useMemo(() => technicians
     .filter((t: any) => t.type === 'glass')
     .map((t: any) => {
-      const counts = Object.fromEntries(GLASS_STATUSES.map(status => [status, 0]))
+      const scanned = Object.fromEntries(GLASS_STATUSES.map(status => [status, 0]))
       glassItems
         .filter((item: any) => item.technician_id === t.id)
         .forEach((item: any) => {
-          if (GLASS_STATUSES.includes(item.current_status)) counts[item.current_status]++
+          if (GLASS_STATUSES.some(status => status === item.current_status)) scanned[item.current_status]++
         })
-      return { technician: t, counts, total: Object.values(counts).reduce((sum: number, n: any) => sum + Number(n), 0) }
-    }), [glassItems, technicians])
+      const manual = glassManual[t.id] || {}
+      const counts = glassCountsWithManual(scanned, manual)
+      return { technician: t, scanned, manual, counts, total: Object.values(counts).reduce((sum, n) => sum + n, 0) }
+    }), [glassItems, technicians, glassManual])
 
   const glassServiceName = new Map<string, string>(
     services.filter((s: any) => GLASS_SERVICE_NAMES.includes(s.name)).map((s: any) => [s.id, s.name])
@@ -296,11 +339,55 @@ export default function DailyWorkEfficiencyPage() {
       Technician: row.technician.name,
       ...Object.fromEntries(GLASS_STATUSES.map(status => [status, row.counts[status] || 0])),
       Total: row.total,
+      ...Object.fromEntries(GLASS_STATUSES.filter(isManualGlassStatus).map(status => [`${status} (manual)`, row.manual[status] || 0])),
     }))
     const ws = XLSX.utils.json_to_sheet(rows)
     const wb = XLSX.utils.book_new()
     XLSX.utils.book_append_sheet(wb, ws, 'Glass Efficiency')
     XLSX.writeFile(wb, `Glass_Work_Efficiency_${selectedDate}.xlsx`)
+  }
+
+  async function saveGlassManual(technicianId: string, status: ManualGlassStatus, value: string) {
+    const key = `${technicianId}|${status}`
+    const quantity = parseGlassManualQuantity(value)
+    if (quantity === null) {
+      setGlassManualError('Enter a whole number from 0 to 2147483647 for the additional quantity.')
+      return
+    }
+    const saved = glassManual[technicianId]?.[status] || 0
+    if (quantity === saved) {
+      setGlassDraft(prev => { const next = { ...prev }; delete next[key]; return next })
+      setGlassManualError('')
+      return
+    }
+
+    const date = selectedDate
+    setGlassSaving(true)
+    setGlassManualError('')
+    try {
+      const response = await fetch('/api/reports/efficiency/glass-manual', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ technicianId, date, status, quantity })
+      })
+      const result = await response.json()
+      if (!response.ok) throw new Error(result.error || 'Could not save Glass manual quantity.')
+      if (selectedDateRef.current === date) {
+        setGlassManual(prev => ({ ...prev, [technicianId]: { ...prev[technicianId], [status]: quantity } }))
+        setGlassDraft(prev => { const next = { ...prev }; delete next[key]; return next })
+      }
+    } catch (error) {
+      setGlassManualError(`Could not save manual quantity for ${date}: ${error instanceof Error ? error.message : 'Request failed'}`)
+    } finally {
+      setGlassSaving(false)
+    }
+  }
+
+  function changeReportDate(date: string) {
+    if (glassSaving || date === selectedDate) return
+    if (Object.keys(glassDraft).length > 0 && !window.confirm('Discard unsaved Glass manual quantities and change the date?')) return
+    selectedDateRef.current = date
+    setSelectedDate(date)
   }
 
   async function saveManual(techId: string) {
@@ -458,7 +545,7 @@ export default function DailyWorkEfficiencyPage() {
         <div className="flex flex-wrap items-center gap-3">
           <button
             onClick={teamTab === 'glass' ? exportGlassToExcel : exportToExcel}
-            disabled={teamTab === 'repair' ? colCount === 0 : false}
+            disabled={teamTab === 'repair' ? colCount === 0 : !glassManualReady || loading || glassSaving || Object.keys(glassDraft).length > 0}
             className="px-3 py-2 text-xs font-bold bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg shadow cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
           >
             Export Excel
@@ -475,7 +562,8 @@ export default function DailyWorkEfficiencyPage() {
           <div className="flex items-center gap-2 border-l pl-3">
             <label className="text-xs font-bold text-gray-700">Date:</label>
             <button
-              onClick={() => setSelectedDate(shiftDateStr(selectedDate, -1))}
+              onClick={() => changeReportDate(shiftDateStr(selectedDate, -1))}
+              disabled={glassSaving}
               className="px-2 py-2 text-xs border rounded-lg font-bold text-gray-600 hover:bg-gray-100 cursor-pointer"
               title="Previous day"
             >
@@ -484,11 +572,13 @@ export default function DailyWorkEfficiencyPage() {
             <input
               type="date"
               value={selectedDate}
-              onChange={(e) => e.target.value && setSelectedDate(e.target.value)}
+              onChange={(e) => e.target.value && changeReportDate(e.target.value)}
+              disabled={glassSaving}
               className="px-3 py-2 text-xs border rounded-lg font-mono font-semibold focus:outline-none focus:ring-2 focus:ring-slate-900"
             />
             <button
-              onClick={() => setSelectedDate(shiftDateStr(selectedDate, 1))}
+              onClick={() => changeReportDate(shiftDateStr(selectedDate, 1))}
+              disabled={glassSaving}
               className="px-2 py-2 text-xs border rounded-lg font-bold text-gray-600 hover:bg-gray-100 cursor-pointer"
               title="Next day"
             >
@@ -626,6 +716,8 @@ export default function DailyWorkEfficiencyPage() {
 
       {teamTab === 'glass' && (
         <div className="space-y-4">
+        <p className="text-xs text-gray-600">Enter additional quantities below; they are added to scanned phones and saved when you leave the field. The IMEI list contains scanned phones only.</p>
+        {glassManualError && <div role="alert" className="p-3 bg-red-50 text-red-700 rounded-lg border text-sm">{glassManualError}</div>}
         <div className="bg-white rounded-lg shadow-sm border overflow-x-auto">
           <table className="w-full text-left text-xs whitespace-nowrap">
             <thead className="bg-slate-900 text-white">
@@ -640,9 +732,35 @@ export default function DailyWorkEfficiencyPage() {
                 <tr key={row.technician.id}>
                   <td className="p-3 font-semibold">{row.technician.name}</td>
                   {GLASS_STATUSES.map(status => (
-                    <td key={status} className="p-3 text-center font-mono">{row.counts[status] || 0}</td>
+                    <td key={status} className="p-3 text-center">
+                      <div className="font-mono font-semibold">{glassManualReady ? row.counts[status] : row.scanned[status]}</div>
+                      {isManualGlassStatus(status) && (
+                        <div className="mt-1 space-y-1">
+                          <div className="text-gray-500">Scanned: {row.scanned[status]} · Extra:</div>
+                          <input
+                            type="text"
+                            inputMode="numeric"
+                            aria-label={`Additional ${status} quantity for ${row.technician.name}`}
+                            value={glassDraft[`${row.technician.id}|${status}`] ?? String(row.manual[status] || 0)}
+                            onChange={event => {
+                              const value = event.target.value
+                              setGlassDraft(prev => ({ ...prev, [`${row.technician.id}|${status}`]: value }))
+                            }}
+                            onBlur={event => {
+                              const key = `${row.technician.id}|${status}`
+                              if (Object.hasOwn(glassDraft, key)) void saveGlassManual(row.technician.id, status, event.currentTarget.value)
+                            }}
+                            onKeyDown={event => {
+                              if (event.key === 'Enter') event.currentTarget.blur()
+                            }}
+                            disabled={!glassManualReady || loading || glassSaving}
+                            className="w-20 border rounded px-2 py-1 text-center font-mono disabled:bg-gray-100"
+                          />
+                        </div>
+                      )}
+                    </td>
                   ))}
-                  <td className="p-3 text-center font-mono font-bold">{row.total}</td>
+                  <td className="p-3 text-center font-mono font-bold">{glassManualReady ? row.total : Object.values(row.scanned).reduce((sum: number, value) => sum + Number(value), 0)}</td>
                 </tr>
               ))}
             </tbody>

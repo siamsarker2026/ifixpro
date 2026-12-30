@@ -4,6 +4,7 @@ import { useState, useRef, useEffect } from 'react'
 import { supabase } from '@/lib/supabase'
 import { playSuccess, playError, playWarning } from '@/lib/sounds'
 import { glassScanDecision } from '@/lib/glassDuplicateCheck'
+import { repairReceiveStatus, resolveRepairServiceNames } from '@/lib/repairWorkflow'
 
 // Short numeric tag (e.g. 102) used at assignment for a phone with no readable
 // IMEI. Real IMEIs are 15 digits, so the two can never be confused.
@@ -26,6 +27,7 @@ interface QueueItem {
   errorMsg?: string
   time: string
   forDate: string
+  itemId?: string
   details?: {
     referenceNo?: string
     technician?: string
@@ -37,9 +39,9 @@ interface QueueItem {
 export default function RepairReceivePage() {
   const [teamMode, setTeamMode] = useState<'repair' | 'glass'>('repair')
   const [mode, setMode] = useState<'receive' | 'reject'>('receive')
+  const [replaceRejectedPlaceholder, setReplaceRejectedPlaceholder] = useState(false)
   const [imeiInput, setImeiInput] = useState('')
   const [rejectionReason, setRejectionReason] = useState('')
-  const [servicesMap, setServicesMap] = useState<Map<string, string>>(new Map())
   
   const [queue, setQueue] = useState<QueueItem[]>([])
   const [recentProcessed, setRecentProcessed] = useState<any[]>([])
@@ -135,7 +137,6 @@ export default function RepairReceivePage() {
         .select('id, name, status_mapping, is_active')
         .order('name')
       data = refreshed.data || data
-      setServicesMap(new Map(data.map(s => [s.id, s.name])))
       setGlassServices((data || []).filter(s => GLASS_SERVICES.some(gs => gs.name === s.name)))
     }
   }
@@ -193,16 +194,6 @@ export default function RepairReceivePage() {
     processQueue()
   }, [queue])
 
-  function determineStatus(serviceNames: string[]): string {
-    if (!serviceNames || serviceNames.length === 0) return 'Repaired'
-    const combined = serviceNames.join(' ').toLowerCase()
-    if (combined.includes('opening')) return 'Opened'
-    if (combined.includes('closing')) return 'Closed'
-    if (combined.includes('rework')) return 'Reworked'
-    if (combined.includes('checking')) return 'Checked'
-    return 'Repaired'
-  }
-
   async function handleScanSubmit(e: React.FormEvent) {
     e.preventDefault()
     const cleanImei = imeiInput.trim()
@@ -222,7 +213,7 @@ export default function RepairReceivePage() {
       return
     }
 
-    // Placeholder number -> find the Assigned phone carrying it, then ask for the real IMEI.
+    // Placeholder number -> find its Assigned phone before receiving or rejecting it.
     if (PLACEHOLDER_RE.test(cleanImei)) {
       setImeiInput('')
       setReplaceError('')
@@ -236,6 +227,10 @@ export default function RepairReceivePage() {
       if (findErr || !found) {
         playError()
         setReplaceError(`No phone currently assigned with number ${cleanImei}.`)
+        return
+      }
+      if (mode === 'reject' && !replaceRejectedPlaceholder) {
+        enqueueReceive(cleanImei, found.id)
         return
       }
       setReplaceInput('')
@@ -508,7 +503,7 @@ export default function RepairReceivePage() {
     setTimeout(() => inputRef.current?.focus(), 0)
   }
 
-  function enqueueReceive(cleanImei: string) {
+  function enqueueReceive(cleanImei: string, itemId?: string) {
     const alreadyQueued = queueRef.current.some(q => q.imei === cleanImei && (q.status === 'Queued' || q.status === 'Processing'))
     if (alreadyQueued) {
       setImeiInput('')
@@ -518,6 +513,7 @@ export default function RepairReceivePage() {
     const newItem: QueueItem = {
       id: `${Date.now()}-${Math.random().toString(36).substr(2, 5)}`,
       imei: cleanImei,
+      itemId,
       mode,
       rejectionReason: mode === 'reject' ? rejectionReason.trim() : null,
       status: 'Queued',
@@ -644,7 +640,7 @@ export default function RepairReceivePage() {
       if (!user) throw new Error('Session expired. Please log in.')
 
       // 1. Search for latest item by IMEI (Explicit foreign key specified to fix ambiguity)
-      const { data, error } = await supabase
+      let itemQuery = supabase
         .from('repair_request_items')
         .select(`
           *,
@@ -652,6 +648,8 @@ export default function RepairReceivePage() {
           repair_requests (reference_number, user_id, status)
         `)
         .eq('imei', nextItem.imei)
+      if (nextItem.itemId) itemQuery = itemQuery.eq('id', nextItem.itemId)
+      const { data, error } = await itemQuery
         .order('created_at', { ascending: false })
         .limit(1)
 
@@ -673,9 +671,17 @@ export default function RepairReceivePage() {
         ? itemData.service_ids
         : (itemData.service_id ? [itemData.service_id] : [])
 
-      const serviceNames = ids.map((id: string) => servicesMap.get(id) || 'Unknown Service')
       const isRejectedMode = nextItem.mode === 'reject'
-      const computedStatus = isRejectedMode ? 'Rejected' : determineStatus(serviceNames)
+      let serviceNames: string[] = []
+      if (ids.length > 0) {
+        const { data: assignedServices, error: serviceError } = await supabase
+          .from('services')
+          .select('id,name')
+          .in('id', ids)
+        if (serviceError) throw new Error(`Could not check assigned services: ${serviceError.message}`)
+        serviceNames = resolveRepairServiceNames(ids, assignedServices || [], !isRejectedMode)
+      }
+      const computedStatus = isRejectedMode ? 'Rejected' : repairReceiveStatus(serviceNames)
 
       const updatePayload: any = {
         current_status: computedStatus,
@@ -868,6 +874,10 @@ export default function RepairReceivePage() {
             onChange={(e) => setRejectionReason(e.target.value)}
             className="w-full bg-white text-gray-900 border border-amber-300 p-3 rounded-lg focus:ring-2 focus:ring-amber-900 outline-none text-sm font-sans"
           />
+          <label className="flex items-center gap-2 text-sm text-amber-900">
+            <input type="checkbox" checked={replaceRejectedPlaceholder} onChange={e => setReplaceRejectedPlaceholder(e.target.checked)} />
+            Replace placeholder number with IMEI before rejecting
+          </label>
         </div>
       )}
 

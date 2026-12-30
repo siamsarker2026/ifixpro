@@ -5,6 +5,7 @@ import { supabase } from '@/lib/supabase'
 import * as XLSX from 'xlsx'
 import jsPDF from 'jspdf'
 import autoTable from 'jspdf-autotable'
+import { repairStatusAsOf } from '@/lib/repairWorkflow'
 
 // Asia/Dubai is a fixed UTC+4 offset (no DST), so the day boundary in Dubai
 // local time can be computed as a constant offset from UTC without a TZ lib.
@@ -104,7 +105,13 @@ export default function DailyTechnicianStockPage() {
       setErrorMsg(techError.message)
       setLoading(false)
       setInitialLoading(false)
-      return
+      return null
+    }
+    if (itemsError || carriedError) {
+      setErrorMsg(`Could not load repair request items: ${(itemsError || carriedError)?.message}`)
+      setLoading(false)
+      setInitialLoading(false)
+      return null
     }
     const techs = techData || []
     setTechnicians(techs)
@@ -174,21 +181,15 @@ export default function DailyTechnicianStockPage() {
         resolved_assigned_by: resolvedAssigned,
         resolved_received_by: resolvedReceived,
         resolved_services: resolvedServices,
-        display_status: receivedAsOf ? (item.current_status || 'Repaired') : 'Pending',
+        display_status: repairStatusAsOf(item.current_status, item.received_at, endMs),
         received_at_asof: receivedAsOf ? item.received_at : null,
         rejection_reason_asof: receivedAsOf ? item.rejection_reason : null
       }
     }
 
-    let assignedToday: any[] = []
-    if (itemsError) {
-      console.error(itemsError.message)
-    } else {
-      assignedToday = (itemsData || []).filter((item: any) => !isGlassItem(item)).map(processItem)
-    }
+    const assignedToday = (itemsData || []).filter((item: any) => !isGlassItem(item)).map(processItem)
     setDateItems(assignedToday)
 
-    if (carriedError) console.error(carriedError.message)
     const carriedOver = (carriedData || []).filter((item: any) => !isGlassItem(item)).map(processItem)
 
     const combined = [...assignedToday, ...carriedOver].sort((a, b) => {
@@ -199,6 +200,7 @@ export default function DailyTechnicianStockPage() {
 
     setLoading(false)
     setInitialLoading(false)
+    return combined
   }
 
   const stockMap = new Map(stockRecords.map(s => [s.technician_id, s]))
@@ -431,11 +433,20 @@ export default function DailyTechnicianStockPage() {
     fetchData()
   }
 
-  function exportToExcel() {
-    // Exports exactly the rows currently visible in the Repair Request List
-    // table below (same selectedDate, same technician filter) — never a
-    // separately-fetched or stale dataset.
-    const dataToExport = filteredDateItems.map(item => {
+  async function exportToExcel() {
+    let updatedItems: any[] | null
+    try {
+      updatedItems = await fetchData()
+    } catch (error) {
+      setLoading(false)
+      setErrorMsg(`Could not refresh repair request items: ${error instanceof Error ? error.message : 'Request failed'}`)
+      return
+    }
+    if (!updatedItems) return
+    const itemsToExport = selectedTechnicianId === 'ALL'
+      ? updatedItems
+      : updatedItems.filter(item => item.technician_id === selectedTechnicianId)
+    const dataToExport = itemsToExport.map(item => {
       return {
         'Technician / Vendor': item.technicians_vendors?.name || 'Unassigned',
         'IMEI': item.imei,
@@ -559,7 +570,8 @@ export default function DailyTechnicianStockPage() {
         <div className="flex flex-wrap items-center gap-3">
           <button
             onClick={exportToExcel}
-            className="px-3 py-2 text-xs font-bold bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg shadow cursor-pointer"
+            disabled={loading}
+            className="px-3 py-2 text-xs font-bold bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg shadow cursor-pointer disabled:opacity-50"
           >
             Export Excel (IMEI Details)
           </button>

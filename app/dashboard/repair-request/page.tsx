@@ -4,24 +4,35 @@ import { useState, useEffect, useRef } from 'react'
 import { supabase } from '@/lib/supabase'
 import { masterSupabase } from '@/lib/masterSupabase'
 import { playSuccess, playError, playWarning } from '@/lib/sounds'
+import { repairDeviceFromLookup } from '@/lib/repairDeviceLookup'
+import { deletePreviewedPendingRepairs, pendingClearCutoff, PENDING_STATUSES, type PendingRepairItem } from '@/lib/repairPendingClear'
+import { servicesForRepeatRepair, type RepairService } from '@/lib/repairWorkflow'
 
 // A "placeholder number" is a short numeric tag (e.g. 102, 103) used for a phone
 // that has no readable IMEI (dead / no power). Real IMEIs are 15 digits, so a
 // plain 1-6 digit number can never be confused with one.
 const PLACEHOLDER_RE = /^\d{1,6}$/
+const GLASS_SERVICES = ['Opening for glass', 'Closing for glass', 'Clay filling', 'Water tape remove']
+
+type ClearTechnician = { id: string; name: string; is_active: boolean | null }
+type ClearPreview = {
+  technicians: ClearTechnician[]
+  date: string
+  cutoff: string
+  items: PendingRepairItem[]
+}
 
 interface QueueItem {
   id: string
   imei: string
   technicianId: string
-  services: any[]
+  services: RepairService[]
   remarks: string
-  status: 'Queued' | 'Processing' | 'Saved' | 'Error'
+  status: 'Queued' | 'Processing' | 'Needs choice' | 'Needs model' | 'Saved' | 'Error'
   errorMsg?: string
   time: string
-  // Set only for placeholder numbers: the model typed in by the user (there is
-  // no Master Data record to read it from).
-  placeholderModel?: string
+  manualModel?: string
+  repeatChoice?: 'reassign' | 'rework'
 }
 
 export default function RepairRequestPage() {
@@ -49,14 +60,27 @@ export default function RepairRequestPage() {
   // Placeholder-number flow: after a number like 102 is scanned we ask for the model.
   const [pendingPlaceholder, setPendingPlaceholder] = useState<string | null>(null)
   const [placeholderModel, setPlaceholderModel] = useState('')
+  const [missingMasterModel, setMissingMasterModel] = useState('')
   const [modelOptions, setModelOptions] = useState<string[]>([])
   const modelInputRef = useRef<HTMLInputElement>(null)
+  const missingMasterModelRef = useRef<HTMLInputElement>(null)
+  const missingMasterItem = queue.find(item => item.status === 'Needs model')
+  const repeatItem = queue.find(item => item.status === 'Needs choice')
+  const [repeatChoiceError, setRepeatChoiceError] = useState('')
 
   // Applied to every IMEI scanned in this batch — e.g. the battery brand
   // used for this whole run of assignments. Not per-IMEI entry.
   const [batchRemarks, setBatchRemarks] = useState('')
   const [isRemoveMode, setIsRemoveMode] = useState(false)
   const [statusMessage, setStatusMessage] = useState<{ text: string; type: 'success' | 'error' | 'info' } | null>(null)
+  const [showClearPending, setShowClearPending] = useState(false)
+  const [clearTechnicians, setClearTechnicians] = useState<ClearTechnician[]>([])
+  const [clearTechIds, setClearTechIds] = useState<string[]>([])
+  const [clearDate, setClearDate] = useState('')
+  const [clearPreview, setClearPreview] = useState<ClearPreview | null>(null)
+  const [clearBusy, setClearBusy] = useState(false)
+  const [clearError, setClearError] = useState('')
+  const [clearResult, setClearResult] = useState('')
 
   useEffect(() => {
     fetchInitialData()
@@ -65,6 +89,10 @@ export default function RepairRequestPage() {
   useEffect(() => {
     processQueue()
   }, [queue])
+
+  useEffect(() => {
+    if (missingMasterItem && !pendingPlaceholder) missingMasterModelRef.current?.focus()
+  }, [missingMasterItem, pendingPlaceholder])
 
   useEffect(() => {
     if (!statusMessage) return
@@ -155,6 +183,96 @@ export default function RepairRequestPage() {
     setServiceSearch('')
   }
 
+  async function toggleClearPending() {
+    if (showClearPending) {
+      setShowClearPending(false)
+      setClearPreview(null)
+      return
+    }
+    setShowClearPending(true)
+    setClearError('')
+    setClearBusy(true)
+    try {
+      const { data, error } = await supabase.from('technicians_vendors')
+        .select('id,name,is_active')
+        .in('type', ['repair', 'vendor'])
+        .order('name')
+      if (error) throw new Error(error.message)
+      setClearTechnicians(data || [])
+    } catch (e: unknown) {
+      setClearError(e instanceof Error ? e.message : 'Could not load technicians.')
+    } finally {
+      setClearBusy(false)
+    }
+  }
+
+  async function previewPendingClear() {
+    setClearError('')
+    setClearResult('')
+    setClearPreview(null)
+    setClearBusy(true)
+    try {
+      if (clearTechIds.length === 0) throw new Error('Select at least one technician.')
+      const cutoff = pendingClearCutoff(clearDate)
+      const { data: glassServices, error: serviceError } = await supabase
+        .from('services').select('id').in('name', GLASS_SERVICES)
+      if (serviceError) throw new Error(`Could not check Glass services: ${serviceError.message}`)
+      const glassIds = new Set((glassServices || []).map(service => service.id))
+      const items: PendingRepairItem[] = []
+      let after: string | null = null
+      while (true) {
+        let query = supabase.from('repair_request_items')
+          .select('id,imei,model,created_at,technician_id,service_ids')
+          .in('technician_id', clearTechIds)
+          .is('received_at', null)
+          .or(PENDING_STATUSES)
+          .lt('created_at', cutoff)
+          .order('id')
+          .limit(500)
+        if (after) query = query.gt('id', after)
+        const { data, error } = await query
+        if (error) throw new Error(`Could not load pending phones: ${error.message}`)
+        const page: PendingRepairItem[] = data || []
+        items.push(...page.filter(item => !(item.service_ids || []).some(id => glassIds.has(id))))
+        if (page.length < 500) break
+        after = page[page.length - 1].id
+      }
+      setClearPreview({
+        technicians: clearTechnicians.filter(tech => clearTechIds.includes(tech.id)),
+        date: clearDate,
+        cutoff,
+        items,
+      })
+    } catch (e: unknown) {
+      setClearError(e instanceof Error ? e.message : 'Could not preview pending phones.')
+    } finally {
+      setClearBusy(false)
+    }
+  }
+
+  async function deletePendingPreview() {
+    if (!clearPreview || clearPreview.items.length === 0) return
+    const names = clearPreview.technicians.map(tech => tech.name).join(', ')
+    if (!window.confirm(`Permanently delete ${clearPreview.items.length} pending repair request(s) for ${names}, through ${clearPreview.date} (Dubai time)? This can change historical reports and cannot be undone.`)) return
+
+    setClearBusy(true)
+    setClearError('')
+    setClearResult('')
+    const deletedIds = new Set<string>()
+    try {
+      await deletePreviewedPendingRepairs(supabase, clearPreview.items, clearPreview.cutoff, deletedIds)
+      setClearResult(`Permanently deleted ${deletedIds.size} pending repair request(s).`)
+    } catch (e: unknown) {
+      setClearError(`${e instanceof Error ? e.message : 'Could not delete pending phones.'} Confirmed deleted: ${deletedIds.size}. Some updates may have completed; preview again.`)
+    } finally {
+      setScannedItems(prev => prev.filter(item => !deletedIds.has(item.id)))
+      const deletedPhones = new Set(clearPreview.items.filter(item => deletedIds.has(item.id)).map(item => JSON.stringify([item.technician_id, item.imei])))
+      setQueue(prev => prev.filter(item => item.status !== 'Saved' || !deletedPhones.has(JSON.stringify([item.technicianId, item.imei]))))
+      setClearPreview(null)
+      setClearBusy(false)
+    }
+  }
+
   async function handleScanSubmit(e: React.FormEvent) {
     e.preventDefault()
     if (!imeiInput.trim()) return
@@ -201,11 +319,10 @@ export default function RepairRequestPage() {
       return
     }
 
-    const alreadyInQueue = queueRef.current.some(q => q.imei === cleanImei && (q.status === 'Queued' || q.status === 'Processing'))
-    const alreadySaved = scannedItems.some(s => s.imei === cleanImei)
+    const alreadyInQueue = queueRef.current.some(q => q.imei === cleanImei && (q.status === 'Queued' || q.status === 'Processing' || q.status === 'Needs model' || q.status === 'Needs choice'))
 
-    if (alreadyInQueue || alreadySaved) {
-      setStatusMessage({ text: `⚠️ IMEI ${cleanImei} is already queued or saved for this technician.`, type: 'info' })
+    if (alreadyInQueue) {
+      setStatusMessage({ text: `⚠️ IMEI ${cleanImei} is already queued.`, type: 'info' })
       setImeiInput('')
       if (imeiInputRef.current) imeiInputRef.current.focus()
       return
@@ -232,7 +349,7 @@ export default function RepairRequestPage() {
       remarks: batchRemarks.trim(),
       status: 'Queued',
       time: new Date().toLocaleTimeString(),
-      placeholderModel: model
+      manualModel: model
     }
 
     setQueue(prev => [newQueueItem, ...prev])
@@ -258,8 +375,51 @@ export default function RepairRequestPage() {
     setTimeout(() => imeiInputRef.current?.focus(), 0)
   }
 
+  function handleMissingMasterModelSubmit(e: React.FormEvent) {
+    e.preventDefault()
+    const model = missingMasterModel.trim()
+    if (!missingMasterItem || !model) return
+    setQueue(prev => prev.map(item => item.id === missingMasterItem.id
+      ? { ...item, manualModel: model, status: 'Queued' }
+      : item))
+    setMissingMasterModel('')
+    setTimeout(() => imeiInputRef.current?.focus(), 0)
+  }
+
+  function cancelMissingMasterModel() {
+    if (!missingMasterItem) return
+    setQueue(prev => prev.map(item => item.id === missingMasterItem.id
+      ? { ...item, status: 'Error', errorMsg: 'Model is required to save an IMEI missing from Master Data.' }
+      : item))
+    setMissingMasterModel('')
+    setTimeout(() => imeiInputRef.current?.focus(), 0)
+  }
+
+  function chooseRepeatRepair(choice: 'reassign' | 'rework') {
+    if (!repeatItem) return
+    try {
+      const chosenServices = servicesForRepeatRepair(repeatItem.services, services, choice)
+      setQueue(prev => prev.map(item => item.id === repeatItem.id
+        ? { ...item, services: chosenServices, repeatChoice: choice, status: 'Queued' }
+        : item))
+      setRepeatChoiceError('')
+      setTimeout(() => imeiInputRef.current?.focus(), 0)
+    } catch (error) {
+      setRepeatChoiceError(error instanceof Error ? error.message : 'Could not select services.')
+    }
+  }
+
+  function cancelRepeatRepair() {
+    if (!repeatItem) return
+    setQueue(prev => prev.map(item => item.id === repeatItem.id
+      ? { ...item, status: 'Error', errorMsg: 'Assignment cancelled.' }
+      : item))
+    setRepeatChoiceError('')
+    setTimeout(() => imeiInputRef.current?.focus(), 0)
+  }
+
   async function processQueue() {
-    if (processingRef.current) return
+    if (processingRef.current || queueRef.current.some(item => item.status === 'Needs model' || item.status === 'Needs choice')) return
     
     const nextItem = queueRef.current.find(q => q.status === 'Queued')
     if (!nextItem) return
@@ -284,22 +444,37 @@ export default function RepairRequestPage() {
         throw new Error('IMEI is currently active (Assigned) in another repair flow.')
       }
 
-      // Placeholder numbers have no Master Data record - the model was typed in.
-      let device: { model: any; gb: any; color: any }
-      if (nextItem.placeholderModel) {
-        // storage/colour columns don't accept null, so use empty text (reports show it as —)
-        device = { model: nextItem.placeholderModel, gb: '', color: '' }
-      } else {
-        const res = await fetch(`/api/device?imei=${nextItem.imei}`)
-        const apiResult = await res.json()
+      if (!PLACEHOLDER_RE.test(nextItem.imei) && !nextItem.repeatChoice) {
+        const { data: previousRepair, error: previousError } = await supabase
+          .from('repair_request_items')
+          .select('id')
+          .eq('imei', nextItem.imei)
+          .eq('technician_id', nextItem.technicianId)
+          .or('current_status.ilike.Repaired,current_status.ilike.Reworked')
+          .limit(1)
 
-        if (!apiResult.success || !apiResult.device) {
-          throw new Error(apiResult.error || 'IMEI not found in Master Database')
+        if (previousError) throw new Error(`Could not check previous repairs: ${previousError.message}`)
+        if (previousRepair && previousRepair.length > 0) {
+          setQueue(prev => prev.map(item => item.id === nextItem.id ? { ...item, status: 'Needs choice' } : item))
+          return
         }
-        device = apiResult.device
       }
 
-      const serviceIdsArray = nextItem.services.map((s: any) => s.id)
+      let device: { model: string | null; gb: string | null; color: string | null }
+      if (nextItem.manualModel) {
+        device = { model: nextItem.manualModel, gb: '', color: '' }
+      } else {
+        const res = await fetch(`/api/device?imei=${nextItem.imei}`)
+        const apiResult = repairDeviceFromLookup(res.status, await res.json())
+
+        if (!apiResult) {
+          setQueue(prev => prev.map(item => item.id === nextItem.id ? { ...item, status: 'Needs model' } : item))
+          return
+        }
+        device = apiResult
+      }
+
+      const serviceIdsArray = nextItem.services.map(s => s.id)
       const { data: { user } } = await supabase.auth.getUser()
 
       const { data: insertedItem, error: itemError } = await supabase
@@ -339,7 +514,7 @@ export default function RepairRequestPage() {
       setScannedItems(prev => [{
         id: insertedItem.id,
         imei: nextItem.imei,
-        services: nextItem.services.map((s: any) => s.name),
+        services: nextItem.services.map(s => s.name),
         time: nextItem.time
       }, ...prev])
 
@@ -362,16 +537,97 @@ export default function RepairRequestPage() {
 
   return (
     <div className="max-w-4xl mx-auto space-y-6 p-6">
-      <div className="bg-white p-6 rounded-lg shadow-sm border flex flex-wrap justify-between items-center gap-4">
+      <div className="bg-white p-6 rounded-lg shadow-sm border flex flex-wrap justify-between items-start gap-4">
         <div>
           <h2 className="text-xl font-bold text-gray-800">Technician Repair Scanning Hub</h2>
           <p className="text-sm text-gray-500 mt-1">Select a technician, pick services, and scan IMEIs continuously grouped by technician.</p>
         </div>
+        <button
+          type="button"
+          onClick={toggleClearPending}
+          disabled={clearBusy}
+          aria-expanded={showClearPending}
+          aria-controls="clear-pending-controls"
+          className="ml-auto shrink-0 px-2 py-1 border rounded text-xs text-gray-600 hover:bg-gray-50 disabled:opacity-50"
+        >
+          {showClearPending ? 'Close pending controls' : 'Manage pending'}
+        </button>
       </div>
 
       {fetchError && (
         <div className="bg-red-50 text-red-600 p-4 rounded-lg border text-sm">
           Database Error: {fetchError}
+        </div>
+      )}
+
+      {showClearPending && (
+        <div id="clear-pending-controls" className="bg-white p-4 rounded-lg shadow-sm border space-y-3">
+            <p className="text-xs text-gray-600">
+              Select technicians and a date to preview pending repair requests through that Dubai date. Received phones and Glass services are excluded. Deletion is permanent and can change historical reports.
+            </p>
+            <div className="max-h-40 overflow-y-auto border rounded-lg p-2 grid grid-cols-1 sm:grid-cols-2 gap-1">
+              {clearTechnicians.map(tech => (
+                <label key={tech.id} className="flex items-center gap-2 text-sm text-gray-800">
+                  <input
+                    type="checkbox"
+                    checked={clearTechIds.includes(tech.id)}
+                    disabled={clearBusy}
+                    onChange={e => {
+                      const checked = e.target.checked
+                      setClearTechIds(prev => checked ? [...prev, tech.id] : prev.filter(id => id !== tech.id))
+                      setClearPreview(null)
+                      setClearResult('')
+                    }}
+                  />
+                  {tech.name}{tech.is_active === false ? ' (inactive)' : ''}
+                </label>
+              ))}
+              {!clearBusy && clearTechnicians.length === 0 && <p className="text-sm text-gray-500">No technicians loaded.</p>}
+            </div>
+            <div className="flex items-end gap-3 flex-wrap">
+              <label className="text-sm text-gray-700">
+                <span className="block font-medium mb-1">Through date (Dubai)</span>
+                <input type="date" value={clearDate} disabled={clearBusy} onChange={e => {
+                  setClearDate(e.target.value)
+                  setClearPreview(null)
+                  setClearResult('')
+                }} className="border rounded-lg px-3 py-2" />
+              </label>
+              <button type="button" onClick={previewPendingClear} disabled={clearBusy || !clearDate || clearTechIds.length === 0} className="px-4 py-2 border rounded-lg text-sm font-semibold hover:bg-gray-50 disabled:opacity-50">
+                {clearBusy ? 'Working...' : 'Preview pending phones'}
+              </button>
+            </div>
+            {clearError && <p role="alert" className="text-sm text-red-700">{clearError}</p>}
+            {clearResult && <p role="status" className="text-sm text-green-700">{clearResult}</p>}
+            {clearPreview && (
+              <div className="space-y-2 border-t pt-3">
+                <p className="text-sm font-semibold text-gray-900">
+                  {clearPreview.items.length} pending phone(s) through {clearPreview.date}: {clearPreview.technicians.map(tech => tech.name).join(', ')}
+                </p>
+                {clearPreview.items.length > 0 && (
+                  <>
+                    <div className="max-h-48 overflow-auto border rounded-lg">
+                      <table className="w-full text-xs text-left">
+                        <thead className="bg-gray-50"><tr><th className="p-2">Technician</th><th className="p-2">IMEI / number</th><th className="p-2">Model</th><th className="p-2">Assigned (Dubai)</th></tr></thead>
+                        <tbody>
+                          {clearPreview.items.map(item => (
+                            <tr key={item.id} className="border-t">
+                              <td className="p-2">{clearPreview.technicians.find(tech => tech.id === item.technician_id)?.name}</td>
+                              <td className="p-2 font-mono">{item.imei}</td>
+                              <td className="p-2">{item.model || '—'}</td>
+                              <td className="p-2">{new Date(item.created_at).toLocaleString('en-GB', { timeZone: 'Asia/Dubai' })}</td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                    <button type="button" onClick={deletePendingPreview} disabled={clearBusy} className="px-4 py-2 bg-red-700 text-white rounded-lg text-sm font-bold disabled:opacity-50">
+                      Permanently delete previewed phones
+                    </button>
+                  </>
+                )}
+              </div>
+            )}
         </div>
       )}
 
@@ -539,6 +795,45 @@ export default function RepairRequestPage() {
           </form>
         )}
 
+        {!pendingPlaceholder && missingMasterItem && (
+          <form onSubmit={handleMissingMasterModelSubmit} className="mb-4 p-4 rounded-lg border border-amber-300 bg-amber-50 space-y-3">
+            <p className="text-sm font-medium text-amber-900">
+              IMEI <span className="font-mono font-bold">{missingMasterItem.imei}</span> was not found in Master Data. Enter the phone model to assign it.
+            </p>
+            <div className="flex gap-2">
+              <input
+                ref={missingMasterModelRef}
+                list="missing-master-models"
+                type="text"
+                value={missingMasterModel}
+                onChange={e => setMissingMasterModel(e.target.value)}
+                placeholder="e.g. iPhone 13 Pro — press Enter"
+                className="flex-1 bg-white text-gray-900 placeholder:text-gray-400 border border-gray-300 p-2.5 rounded-lg text-sm focus:ring-2 focus:ring-slate-900 outline-none"
+              />
+              <datalist id="missing-master-models">
+                {modelOptions.map(m => <option key={m} value={m} />)}
+              </datalist>
+              <button type="submit" disabled={!missingMasterModel.trim()} className="bg-slate-900 text-white px-4 rounded-lg text-sm disabled:opacity-40 cursor-pointer">Assign</button>
+              <button type="button" onClick={cancelMissingMasterModel} className="border border-gray-300 text-gray-700 px-4 rounded-lg text-sm cursor-pointer">Cancel</button>
+            </div>
+          </form>
+        )}
+
+        {!pendingPlaceholder && !missingMasterItem && repeatItem && (
+          <div role="group" aria-label="Previous repair choice" className="mb-4 p-4 rounded-lg border border-amber-300 bg-amber-50 space-y-3">
+            <p className="text-sm font-medium text-amber-900">
+              IMEI <span className="font-mono font-bold">{repeatItem.imei}</span> was previously repaired by {technicians.find(tech => tech.id === repeatItem.technicianId)?.name || 'this technician'}. Choose how to assign it.
+            </p>
+            <p className="text-xs text-amber-800">Reassign uses the selected services without Rework. Rework adds the Rework service to this phone only.</p>
+            {repeatChoiceError && <p role="alert" className="text-sm text-red-700">{repeatChoiceError}</p>}
+            <div className="flex flex-wrap gap-2">
+              <button type="button" onClick={() => chooseRepeatRepair('reassign')} className="bg-slate-900 text-white px-4 py-2 rounded-lg text-sm">Reassign</button>
+              <button type="button" onClick={() => chooseRepeatRepair('rework')} className="bg-amber-700 text-white px-4 py-2 rounded-lg text-sm">Rework</button>
+              <button type="button" onClick={cancelRepeatRepair} className="border border-gray-300 text-gray-700 px-4 py-2 rounded-lg text-sm">Cancel</button>
+            </div>
+          </div>
+        )}
+
         <form onSubmit={handleScanSubmit} className="space-y-4">
           <div>
             <label className="block text-sm font-medium text-gray-700 mb-1">
@@ -551,7 +846,7 @@ export default function RepairRequestPage() {
               placeholder={isRemoveMode ? 'Scan IMEI to remove...' : 'Scan barcode or type IMEI and press enter...'}
               value={imeiInput}
               onChange={(e) => setImeiInput(e.target.value)}
-              disabled={!!pendingPlaceholder || (!isRemoveMode && (!technicianId || selectedServices.length === 0))}
+              disabled={!!pendingPlaceholder || !!missingMasterItem || !!repeatItem || (!isRemoveMode && (!technicianId || selectedServices.length === 0))}
               className={`w-full bg-white text-gray-900 placeholder:text-gray-400 border p-3 rounded-lg focus:ring-2 outline-none font-mono disabled:bg-gray-100 disabled:cursor-not-allowed ${
                 isRemoveMode ? 'border-red-300 focus:ring-red-600' : 'border-gray-300 focus:ring-slate-900'
               }`}
@@ -586,6 +881,8 @@ export default function RepairRequestPage() {
                       <td className="p-2.5">
                         {item.status === 'Queued' && <span className="bg-gray-200 text-gray-800 px-2 py-0.5 rounded font-sans font-semibold">Queued</span>}
                         {item.status === 'Processing' && <span className="bg-blue-100 text-blue-800 px-2 py-0.5 rounded font-sans font-semibold animate-pulse">Processing...</span>}
+                        {item.status === 'Needs choice' && <span className="bg-amber-100 text-amber-800 px-2 py-0.5 rounded font-sans font-semibold">Needs choice</span>}
+                        {item.status === 'Needs model' && <span className="bg-amber-100 text-amber-800 px-2 py-0.5 rounded font-sans font-semibold">Needs model</span>}
                         {item.status === 'Saved' && <span className="bg-emerald-100 text-emerald-800 px-2 py-0.5 rounded font-sans font-semibold">Saved ✓</span>}
                         {item.status === 'Error' && <span className="bg-red-100 text-red-800 px-2 py-0.5 rounded font-sans font-semibold">Error ✕</span>}
                       </td>

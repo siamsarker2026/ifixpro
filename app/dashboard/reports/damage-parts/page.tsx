@@ -159,6 +159,15 @@ export default function DamagePartsPage() {
   )
 
   const selectedPerson = people.find(p => p.id === fPerson)
+  const duplicateEntry = useMemo(() => {
+    const imei = fImei.trim()
+    if (!imei || !fPerson || !fPart) return null
+    return records.find(r =>
+      String(r.imei || '').trim() === imei &&
+      r.person_id === fPerson &&
+      r.part_type_id === fPart
+    ) || null
+  }, [fImei, fPerson, fPart, records])
 
   // Models offered in the entry form: every model in the Price List, whatever
   // the part. A model with no price for the chosen part asks for the price.
@@ -212,6 +221,23 @@ export default function DamagePartsPage() {
     if (!Number.isFinite(unit) || unit < 0) return setMsg({ type: 'error', text: 'Enter the original price (no price in the Price List for this model).' })
     if (!Number.isFinite(cost) || cost < 0) return setMsg({ type: 'error', text: 'Cost must be a number.' })
     if (imei && !/^\d{15}$/.test(imei)) return setMsg({ type: 'error', text: 'IMEI must be 15 digits, or leave it empty.' })
+
+    if (imei) {
+      const { data: existingDuplicate, error: duplicateError } = await supabase
+        .from('damage_records')
+        .select('id')
+        .eq('imei', imei)
+        .eq('person_id', fPerson)
+        .eq('part_type_id', fPart)
+        .limit(1)
+      if (duplicateError) return setMsg({ type: 'error', text: duplicateError.message })
+      if ((existingDuplicate || []).length > 0) {
+        const proceed = window.confirm(
+          `Duplicate entry: IMEI ${imei} already has ${partName.get(fPart)} for ${personName.get(fPerson)}. Save anyway?`
+        )
+        if (!proceed) return
+      }
+    }
 
     setSaving(true)
     const { error } = await supabase.from('damage_records').insert({
@@ -706,6 +732,11 @@ export default function DamagePartsPage() {
                 <div>
                   <label className="block text-gray-500 text-xs mb-1">IMEI (optional)</label>
                   <input value={fImei} onChange={e => setFImei(e.target.value)} inputMode="numeric" maxLength={15} placeholder="15 digits" className={inputCls} />
+                  {duplicateEntry && (
+                    <p className="mt-2 text-xs font-semibold text-amber-700">
+                      Duplicate: this IMEI already has {partName.get(fPart)} for {personName.get(fPerson)}.
+                    </p>
+                  )}
                 </div>
                 <div className="md:col-span-2">
                   <label className="block text-gray-500 text-xs mb-1">Remark (optional)</label>
