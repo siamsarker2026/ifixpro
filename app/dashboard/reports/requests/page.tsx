@@ -1,6 +1,6 @@
 'use client'
 
-import { useState, useEffect } from 'react'
+import { useState, useEffect, useRef } from 'react'
 import { supabase } from '@/lib/supabase'
 import * as XLSX from 'xlsx'
 import jsPDF from 'jspdf'
@@ -49,6 +49,8 @@ export default function DailyTechnicianStockPage() {
   // "20 pcs Glue remove + 70 pcs clay"). Holds what is being typed until the
   // field is left, then it is saved to daily_technician_stock.other_work.
   const [otherWorkDraft, setOtherWorkDraft] = useState<Record<string, string>>({})
+  const [savingOtherWork, setSavingOtherWork] = useState(false)
+  const savingOtherWorkRef = useRef(false)
   // Rows shown in the Repair Request List: IMEIs assigned on the selected day
   // PLUS IMEIs carried over (still with the technician when the day started).
   // `dateItems` stays "assigned on the selected day only" because the stock
@@ -324,7 +326,7 @@ export default function DailyTechnicianStockPage() {
   }, { given: 0, repaired: 0, reworked: 0, opened: 0, checked: 0, closed: 0, rejected: 0, pending: 0 })
 
   async function toggleVerification(techId: string, stockRecordId: string | null, currentStatus: boolean, calculatedGiven: number, calculatedPending: number, calculatedOpening: number) {
-    if (isDayLocked || loading || errorMsg) return
+    if (isDayLocked || loading || errorMsg || savingOtherWorkRef.current) return
 
     const newStatus = !currentStatus
     const res = await fetch('/api/reports/requests/stock-verification', {
@@ -363,46 +365,55 @@ export default function DailyTechnicianStockPage() {
   }
 
   async function saveOtherWork(row: any) {
-    if (isDayLocked || loading || errorMsg) return
+    if (isDayLocked || loading || errorMsg || savingOtherWorkRef.current) return
     const stored = (row.other_work ?? '').trim()
     const text = (otherWorkDraft[row.id] ?? stored).trim()
     if (text === stored) {
       setOtherWorkDraft(prev => { const n = { ...prev }; delete n[row.id]; return n })
       return
     }
-    const value = text === '' ? null : text
-
-    if (row.stock_record_id) {
-      const { error } = await supabase
-        .from('daily_technician_stock')
-        .update({ other_work: value })
-        .eq('id', row.stock_record_id)
-      if (error) {
-        alert('Error saving remarks: ' + error.message)
-        return
-      }
-    } else {
-      const { error } = await supabase
-        .from('daily_technician_stock')
-        .insert({
-          technician_id: row.id,
-          stock_date: selectedDate,
-          opening_pending: row.opening_pending,
-          newly_given: row.newly_given,
-          closing_pending: row.closing_pending,
-          other_work: value
+    savingOtherWorkRef.current = true
+    setSavingOtherWork(true)
+    try {
+      const res = await fetch('/api/reports/requests/stock-verification', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'other_work',
+          technicianId: row.id,
+          stockDate: selectedDate,
+          otherWork: text
         })
-      if (error) {
-        alert('Error saving remarks: ' + error.message)
-        return
+      })
+      const json = await res.json()
+      if (!res.ok) throw new Error(json.error || 'Request failed')
+      if (!json.record || json.record.technician_id !== row.id || json.record.stock_date !== selectedDate) {
+        throw new Error('Invalid response from server; please refresh and check the saved remarks')
       }
+      setStockRecords(prev => {
+        const index = prev.findIndex(record => record.technician_id === row.id && record.stock_date === selectedDate)
+        if (index >= 0) return prev.map((record, i) => i === index ? json.record : record)
+        return [...prev, json.record]
+      })
+      setOtherWorkDraft(prev => { const n = { ...prev }; delete n[row.id]; return n })
+    } catch (error) {
+      alert('Error saving remarks: ' + (error instanceof Error ? error.message : 'Request failed'))
+    } finally {
+      savingOtherWorkRef.current = false
+      setSavingOtherWork(false)
     }
-    setOtherWorkDraft(prev => { const n = { ...prev }; delete n[row.id]; return n })
-    fetchData()
+  }
+
+  function changeDate(date: string) {
+    if (savingOtherWorkRef.current) {
+      alert('Please wait for remarks to finish saving.')
+      return
+    }
+    setSelectedDate(date)
   }
 
   async function handleLockDay() {
-    if (!allRequiredMatched || loading || errorMsg) return
+    if (!allRequiredMatched || loading || errorMsg || savingOtherWorkRef.current) return
     if (!confirm(`Are you sure you want to permanently lock the daily stock and verification records for ${selectedDate}?`)) return
 
     const res = await fetch('/api/reports/requests/stock-verification', {
@@ -420,6 +431,7 @@ export default function DailyTechnicianStockPage() {
   }
 
   async function exportToExcel() {
+    if (savingOtherWorkRef.current) return
     let updatedItems: any[] | null
     try {
       updatedItems = await fetchData()
@@ -498,6 +510,7 @@ export default function DailyTechnicianStockPage() {
   }
 
   function downloadPDF() {
+    if (savingOtherWorkRef.current) return
     const doc = new jsPDF({ orientation: 'landscape' })
     doc.setFontSize(16)
     doc.text(`Technician Daily Operational & Stock Matrix`, 14, 20)
@@ -556,14 +569,15 @@ export default function DailyTechnicianStockPage() {
         <div className="flex flex-wrap items-center gap-3">
           <button
             onClick={exportToExcel}
-            disabled={loading || !!errorMsg}
+            disabled={loading || !!errorMsg || savingOtherWork}
             className="px-3 py-2 text-xs font-bold bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg shadow cursor-pointer disabled:opacity-50"
           >
             Export Excel (IMEI Details)
           </button>
           <button
             onClick={downloadPDF}
-            className="px-3 py-2 text-xs font-bold bg-rose-600 hover:bg-rose-700 text-white rounded-lg shadow cursor-pointer"
+            disabled={savingOtherWork}
+            className="px-3 py-2 text-xs font-bold bg-rose-600 hover:bg-rose-700 text-white rounded-lg shadow cursor-pointer disabled:opacity-50"
           >
             Download PDF
           </button>
@@ -583,7 +597,8 @@ export default function DailyTechnicianStockPage() {
           <div className="flex items-center gap-2 border-l pl-3">
             <label className="text-xs font-bold text-gray-700">Date:</label>
             <button
-              onClick={() => setSelectedDate(shiftDateStr(selectedDate, -1))}
+              onClick={() => changeDate(shiftDateStr(selectedDate, -1))}
+              disabled={savingOtherWork}
               className="px-2 py-2 text-xs border rounded-lg font-bold text-gray-600 hover:bg-gray-100 cursor-pointer"
               title="Previous day"
             >
@@ -592,11 +607,13 @@ export default function DailyTechnicianStockPage() {
             <input
               type="date"
               value={selectedDate}
-              onChange={(e) => setSelectedDate(e.target.value)}
+              onChange={(e) => changeDate(e.target.value)}
+              disabled={savingOtherWork}
               className="px-3 py-2 text-xs border rounded-lg font-mono font-semibold focus:outline-none focus:ring-2 focus:ring-slate-900"
             />
             <button
-              onClick={() => setSelectedDate(shiftDateStr(selectedDate, 1))}
+              onClick={() => changeDate(shiftDateStr(selectedDate, 1))}
+              disabled={savingOtherWork}
               className="px-2 py-2 text-xs border rounded-lg font-bold text-gray-600 hover:bg-gray-100 cursor-pointer"
               title="Next day"
             >
@@ -614,7 +631,7 @@ export default function DailyTechnicianStockPage() {
           <span className="font-mono">{matchedCount} / {requiredTechs.length} Required Technicians Matched</span>
           {!isDayLocked && (
             <button
-              disabled={!allRequiredMatched || loading || !!errorMsg}
+              disabled={!allRequiredMatched || loading || !!errorMsg || savingOtherWork}
               onClick={handleLockDay}
               className={`px-4 py-2 rounded-lg text-xs font-bold transition-all ${
                 allRequiredMatched
@@ -666,7 +683,7 @@ export default function DailyTechnicianStockPage() {
                   <td className="p-4 text-center">
                     {row.isRequired ? (
                       <button
-                        disabled={isDayLocked || loading || !!errorMsg}
+                        disabled={isDayLocked || loading || !!errorMsg || savingOtherWork}
                         onClick={() => toggleVerification(row.id, row.stock_record_id, row.physical_verified, row.newly_given, row.closing_pending, row.opening_pending)}
                         className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer ${
                           row.physical_verified
@@ -687,7 +704,7 @@ export default function DailyTechnicianStockPage() {
                       onChange={(e) => setOtherWorkDraft(prev => ({ ...prev, [row.id]: e.target.value }))}
                       onBlur={() => saveOtherWork(row)}
                       onKeyDown={(e) => { if (e.key === 'Enter') e.currentTarget.blur() }}
-                      disabled={isDayLocked || loading || !!errorMsg}
+                      disabled={isDayLocked || loading || !!errorMsg || savingOtherWork}
                       placeholder="e.g. 20 pcs Glue remove + 70 pcs clay"
                       maxLength={300}
                       className="w-64 px-2 py-1.5 text-xs border rounded-md font-normal text-slate-800 placeholder:text-gray-300 focus:outline-none focus:ring-2 focus:ring-slate-900 disabled:bg-gray-50 disabled:text-gray-500"

@@ -3,6 +3,7 @@
 import { useState, useEffect, useMemo, useRef } from 'react'
 import { supabase } from '@/lib/supabase'
 import { GLASS_STATUSES, glassCountsWithManual, isManualGlassStatus, parseGlassManualQuantity, type ManualGlassStatus } from '@/lib/glassEfficiency'
+import { otherWorkByTechnician } from '@/lib/repairOtherWork'
 import * as XLSX from 'xlsx'
 import jsPDF from 'jspdf'
 import autoTable, { type CellHookData } from 'jspdf-autotable'
@@ -92,6 +93,9 @@ export default function DailyWorkEfficiencyPage() {
   const [receivedItems, setReceivedItems] = useState<any[]>([])
   const [pendingItems, setPendingItems] = useState<any[]>([])
   const [otherWork, setOtherWork] = useState<Record<string, string>>({})
+  const [otherWorkLoading, setOtherWorkLoading] = useState(true)
+  const [otherWorkError, setOtherWorkError] = useState('')
+  const otherWorkRequest = useRef(0)
   const [efficiencyRecs, setEfficiencyRecs] = useState<Record<string, any>>({})
   const [effDraft, setEffDraft] = useState<Record<string, string>>({})
   const [glassItems, setGlassItems] = useState<any[]>([])
@@ -118,7 +122,6 @@ export default function DailyWorkEfficiencyPage() {
       targetsRes,
       receivedRes,
       pendingRes,
-      stockRes,
       effRes,
       glassManualRes
     ] = await Promise.all([
@@ -141,7 +144,6 @@ export default function DailyWorkEfficiencyPage() {
           .or(`received_at.is.null,received_at.gte.${endISO}`)
           .order('id').range(from, to)
       ),
-      supabase.from('daily_technician_stock').select('technician_id, other_work').eq('stock_date', selectedDate),
       supabase.from('daily_efficiency').select('*').eq('work_date', selectedDate),
       fetchGlassManual(selectedDate)
     ])
@@ -187,12 +189,6 @@ export default function DailyWorkEfficiencyPage() {
     setPendingItems((pendingRes.data || []).filter((item: any) =>
       !(item.service_ids || []).some((id: string) => glassServiceIds.has(id))))
 
-    const ow: Record<string, string> = {}
-    ;(stockRes.data || []).forEach((r: any) => {
-      if (r.other_work && String(r.other_work).trim()) ow[r.technician_id] = String(r.other_work).trim()
-    })
-    setOtherWork(ow)
-
     if (effRes.error) {
       setManualSetupMsg('Manual efficiency is not set up yet: run daily-efficiency-setup.sql in the main Supabase project. (' + effRes.error.message + ')')
       setEfficiencyRecs({})
@@ -206,10 +202,42 @@ export default function DailyWorkEfficiencyPage() {
     setInitialLoading(false)
   }
 
+  async function refreshOtherWork(date: string) {
+    const requestId = ++otherWorkRequest.current
+    setOtherWorkLoading(true)
+    setOtherWorkError('')
+    try {
+      const response = await fetch(`/api/reports/efficiency/other-work?date=${encodeURIComponent(date)}`, { cache: 'no-store' })
+      const result = await response.json()
+      if (!response.ok) throw new Error(result.error || 'Could not load other work')
+      const remarks = otherWorkByTechnician(result.rows)
+      if (requestId === otherWorkRequest.current && date === selectedDateRef.current) setOtherWork(remarks)
+    } catch (error) {
+      if (requestId === otherWorkRequest.current && date === selectedDateRef.current) {
+        setOtherWork({})
+        setOtherWorkError(error instanceof Error ? error.message : 'Could not load other work')
+      }
+    } finally {
+      if (requestId === otherWorkRequest.current && date === selectedDateRef.current) setOtherWorkLoading(false)
+    }
+  }
+
   useEffect(() => {
     setEffDraft({})
     setGlassDraft({})
     fetchData()
+    setOtherWork({})
+    void refreshOtherWork(selectedDate)
+    const refresh = () => {
+      if (document.visibilityState === 'visible') void refreshOtherWork(selectedDate)
+    }
+    window.addEventListener('focus', refresh)
+    document.addEventListener('visibilitychange', refresh)
+    return () => {
+      otherWorkRequest.current += 1
+      window.removeEventListener('focus', refresh)
+      document.removeEventListener('visibilitychange', refresh)
+    }
   }, [selectedDate])
 
   const pivot = useMemo(() => {
@@ -431,6 +459,7 @@ export default function DailyWorkEfficiencyPage() {
   }
 
   function exportToExcel() {
+    if (otherWorkLoading || otherWorkError) return
     const names = pivot.cols.map(c => c.name)
     const aoa: (string | number)[][] = []
     aoa.push([`Daily Work Efficiency - ${selectedDate}`])
@@ -456,6 +485,7 @@ export default function DailyWorkEfficiencyPage() {
   }
 
   function exportToPdf() {
+    if (otherWorkLoading || otherWorkError) return
     const doc = new jsPDF({ orientation: 'landscape', unit: 'mm', format: 'a4' })
     const names = pivot.cols.map(c => c.name)
     const pageContentWidth = doc.internal.pageSize.getWidth() - 28
@@ -545,7 +575,7 @@ export default function DailyWorkEfficiencyPage() {
         <div className="flex flex-wrap items-center gap-3">
           <button
             onClick={teamTab === 'glass' ? exportGlassToExcel : exportToExcel}
-            disabled={teamTab === 'repair' ? colCount === 0 : !glassManualReady || loading || glassSaving || Object.keys(glassDraft).length > 0}
+            disabled={teamTab === 'repair' ? colCount === 0 || otherWorkLoading || !!otherWorkError : !glassManualReady || loading || glassSaving || Object.keys(glassDraft).length > 0}
             className="px-3 py-2 text-xs font-bold bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg shadow cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
           >
             Export Excel
@@ -553,7 +583,7 @@ export default function DailyWorkEfficiencyPage() {
           {teamTab === 'repair' && (
             <button
               onClick={exportToPdf}
-              disabled={colCount === 0 || loading}
+              disabled={colCount === 0 || loading || otherWorkLoading || !!otherWorkError}
               className="px-3 py-2 text-xs font-bold bg-rose-600 hover:bg-rose-700 text-white rounded-lg shadow cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
             >
               Export PDF
@@ -590,6 +620,7 @@ export default function DailyWorkEfficiencyPage() {
 
       {errorMsg && <div className="p-4 bg-red-50 text-red-700 rounded-lg border text-sm">Database Error: {errorMsg}</div>}
       {manualSetupMsg && <div className="p-4 bg-amber-50 text-amber-800 rounded-lg border border-amber-200 text-xs">{manualSetupMsg}</div>}
+      {teamTab === 'repair' && otherWorkError && <div role="alert" className="p-4 bg-red-50 text-red-700 rounded-lg border text-sm">Could not load Other work: {otherWorkError}</div>}
 
       <div className="flex gap-2">
         <button onClick={() => setTeamTab('repair')} className={`px-4 py-2 rounded-lg text-sm font-bold ${teamTab === 'repair' ? 'bg-slate-900 text-white' : 'border bg-white'}`}>Repair Team</button>
@@ -653,6 +684,7 @@ export default function DailyWorkEfficiencyPage() {
                   <td className="p-3 sticky left-0 bg-white text-slate-600 font-semibold">
                     Other work
                     <span className="block text-[10px] font-normal text-gray-400">typed in Repair Request Lists</span>
+                    {otherWorkLoading && <span className="block text-[10px] font-normal text-gray-400">Refreshing…</span>}
                   </td>
                   {pivot.cols.map(c => (
                     <td key={c.id} className="p-3 text-center text-slate-700 whitespace-normal min-w-[120px]">{otherWork[c.id] || ''}</td>

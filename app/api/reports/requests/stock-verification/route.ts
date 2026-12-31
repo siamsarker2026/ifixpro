@@ -1,6 +1,7 @@
 import { NextResponse, type NextRequest } from 'next/server'
 import { getCallerAccess, supabaseAdmin } from '@/lib/serverAccess'
 import { canAccessModule } from '@/lib/modules'
+import { saveRepairOtherWork } from '@/lib/repairOtherWork'
 
 export async function GET(request: NextRequest) {
   const access = await getCallerAccess(request)
@@ -58,6 +59,7 @@ export async function POST(request: NextRequest) {
     openingPending?: unknown
     newlyGiven?: unknown
     closingPending?: unknown
+    otherWork?: unknown
   }
   try {
     body = await request.json()
@@ -93,6 +95,16 @@ export async function POST(request: NextRequest) {
   if (locked.error) return NextResponse.json({ error: locked.error.message }, { status: 500 })
   if ((locked.data || []).length > 0) {
     return NextResponse.json({ error: 'This day is locked' }, { status: 409 })
+  }
+
+  if (body.action === 'other_work') {
+    if (typeof body.otherWork !== 'string' || body.otherWork.length > 300) {
+      return NextResponse.json({ error: 'Remarks must be 300 characters or fewer' }, { status: 400 })
+    }
+
+    const result = await saveRepairOtherWork(supabaseAdmin, technicianId, stockDate, body.otherWork)
+    if ('error' in result) return NextResponse.json({ error: result.error }, { status: result.status })
+    return NextResponse.json({ record: result.record })
   }
 
   const verifiedAt = body.physicalVerified ? new Date().toISOString() : null
