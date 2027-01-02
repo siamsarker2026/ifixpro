@@ -1,0 +1,63 @@
+.summaryTable {
+  width: 100%;
+  table-layout: fixed;
+  overflow-wrap: anywhere;
+}
+
+.summaryTable th,
+.summaryTable td {
+  min-width: 0;
+  white-space: normal;
+  padding: 0.35rem 0.2rem;
+}
+
+.technicianName {
+  display: inline-block;
+  writing-mode: vertical-rl;
+  transform: rotate(180deg);
+  text-align: left;
+}
+
+@page efficiency {
+  size: A4 landscape;
+  margin: 10mm;
+}
+
+@media print {
+  :global(body:has(.efficiency-report)) {
+    page: efficiency;
+  }
+
+  :global(body:has(.efficiency-report) aside) {
+    display: none !important;
+  }
+
+  :global(body:has(.efficiency-report) div:has(> main)) {
+    display: block;
+    height: auto;
+  }
+
+  :global(body:has(.efficiency-report) main) {
+    overflow: visible;
+    padding: 0;
+  }
+
+  .summaryTable {
+    font-size: 8pt;
+    line-height: 1.15;
+  }
+
+  .summaryTable th,
+  .summaryTable td {
+    position: static;
+    padding: 0.8mm 0.6mm;
+  }
+
+  .summaryTable tr {
+    break-inside: avoid;
+  }
+
+  .summaryTable tfoot {
+    display: table-row-group;
+  }
+}

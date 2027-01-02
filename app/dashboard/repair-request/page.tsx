@@ -1,12 +1,14 @@
 'use client'
 
-import { useState, useEffect, useRef } from 'react'
+import { useState, useEffect, useRef, useCallback } from 'react'
 import { supabase } from '@/lib/supabase'
 import { masterSupabase } from '@/lib/masterSupabase'
 import { playSuccess, playError, playWarning } from '@/lib/sounds'
 import { repairDeviceFromLookup } from '@/lib/repairDeviceLookup'
 import { deletePreviewedPendingRepairs, pendingClearCutoff, PENDING_STATUSES, type PendingRepairItem } from '@/lib/repairPendingClear'
 import { servicesForRepeatRepair, type RepairService } from '@/lib/repairWorkflow'
+import { fetchTechnicianPending } from '@/lib/repairTechnicianPending'
+import RepairCorrections from './RepairCorrections'
 
 // A "placeholder number" is a short numeric tag (e.g. 102, 103) used for a phone
 // that has no readable IMEI (dead / no power). Real IMEIs are 15 digits, so a
@@ -49,7 +51,13 @@ export default function RepairRequestPage() {
   const [imeiInput, setImeiInput] = useState('')
   
   const [queue, setQueue] = useState<QueueItem[]>([])
-  const [scannedItems, setScannedItems] = useState<any[]>([])
+  const [scannedItems, setScannedItems] = useState<PendingRepairItem[]>([])
+  const [pendingListError, setPendingListError] = useState('')
+  const pendingRequestRef = useRef(0)
+  const pendingMutationRef = useRef(0)
+  const pendingRefreshedSavedIds = useRef(new Set<string>())
+  const [pendingListLoading, setPendingListLoading] = useState(false)
+  const [pendingRefreshVersion, setPendingRefreshVersion] = useState(0)
 
   const processingRef = useRef(false)
   const queueRef = useRef<QueueItem[]>([])
@@ -81,6 +89,7 @@ export default function RepairRequestPage() {
   const [clearBusy, setClearBusy] = useState(false)
   const [clearError, setClearError] = useState('')
   const [clearResult, setClearResult] = useState('')
+  const [showCorrections, setShowCorrections] = useState(false)
 
   useEffect(() => {
     fetchInitialData()
@@ -100,15 +109,6 @@ export default function RepairRequestPage() {
     else if (statusMessage.type === 'success') playSuccess()
     else if (statusMessage.type === 'info') playWarning()
   }, [statusMessage])
-
-  // When technician changes, load their active session items
-  useEffect(() => {
-    if (technicianId) {
-      loadTechnicianScannedItems(technicianId)
-    } else {
-      setScannedItems([])
-    }
-  }, [technicianId])
 
   async function fetchInitialData() {
     setLoading(true)
@@ -141,33 +141,53 @@ export default function RepairRequestPage() {
     setLoading(false)
   }
 
-  async function loadTechnicianScannedItems(techId: string) {
-    const { data: items, error } = await supabase
-      .from('repair_request_items')
-      .select('*')
-      .eq('technician_id', techId)
-      .order('created_at', { ascending: false })
-
-    if (error) {
-      console.error('Error loading technician items:', error)
+  const loadTechnicianScannedItems = useCallback(async (techId: string) => {
+    const request = ++pendingRequestRef.current
+    setPendingListLoading(true)
+    try {
+      while (request === pendingRequestRef.current) {
+        const mutation = pendingMutationRef.current
+        const items = await fetchTechnicianPending(supabase, techId, PENDING_STATUSES)
+        if (request !== pendingRequestRef.current) return
+        if (mutation !== pendingMutationRef.current) continue
+        setScannedItems(items)
+        setPendingListError('')
+        return
+      }
+    } catch (error) {
+      if (request !== pendingRequestRef.current) return
       setScannedItems([])
-    } else {
-      const serviceMap = new Map(services.map(s => [s.id, s.name]))
-
-      const formatted = (items || []).map((item: any) => {
-        const ids = item.service_ids && item.service_ids.length > 0 ? item.service_ids : []
-        const serviceNames = ids.map((id: string) => serviceMap.get(id) || 'Unknown Service')
-
-        return {
-          id: item.id,
-          imei: item.imei,
-          services: serviceNames,
-          time: new Date(item.created_at).toLocaleTimeString()
-        }
-      })
-      setScannedItems(formatted)
+      setPendingListError(error instanceof Error ? error.message : 'Could not load pending phones.')
+    } finally {
+      if (request === pendingRequestRef.current) setPendingListLoading(false)
     }
-  }
+  }, [])
+
+  useEffect(() => {
+    pendingRequestRef.current += 1
+    setScannedItems([])
+    setPendingListError('')
+    if (technicianId) {
+      void loadTechnicianScannedItems(technicianId)
+    } else {
+      setPendingListLoading(false)
+    }
+    return () => { pendingRequestRef.current += 1 }
+  }, [technicianId, loadTechnicianScannedItems, pendingRefreshVersion])
+
+  useEffect(() => {
+    const refresh = () => {
+      if (document.visibilityState === 'visible' && technicianId) {
+        void loadTechnicianScannedItems(technicianId)
+      }
+    }
+    window.addEventListener('focus', refresh)
+    document.addEventListener('visibilitychange', refresh)
+    return () => {
+      window.removeEventListener('focus', refresh)
+      document.removeEventListener('visibilitychange', refresh)
+    }
+  }, [technicianId, loadTechnicianScannedItems])
 
   const filteredServices = services.filter(s =>
     s.name.toLowerCase().includes(serviceSearch.toLowerCase())
@@ -265,6 +285,7 @@ export default function RepairRequestPage() {
     } catch (e: unknown) {
       setClearError(`${e instanceof Error ? e.message : 'Could not delete pending phones.'} Confirmed deleted: ${deletedIds.size}. Some updates may have completed; preview again.`)
     } finally {
+      if (deletedIds.size > 0) pendingMutationRef.current += 1
       setScannedItems(prev => prev.filter(item => !deletedIds.has(item.id)))
       const deletedPhones = new Set(clearPreview.items.filter(item => deletedIds.has(item.id)).map(item => JSON.stringify([item.technician_id, item.imei])))
       setQueue(prev => prev.filter(item => item.status !== 'Saved' || !deletedPhones.has(JSON.stringify([item.technicianId, item.imei]))))
@@ -309,7 +330,8 @@ export default function RepairRequestPage() {
         return
       }
 
-      setScannedItems(prev => prev.filter(item => item.imei !== cleanImei))
+      pendingMutationRef.current += 1
+      setScannedItems(prev => prev.filter(item => item.id !== existingMatch.id))
       setStatusMessage({ text: 'IMEI removed from technician assignment', type: 'success' })
       return
     }
@@ -497,6 +519,8 @@ export default function RepairRequestPage() {
         throw new Error(itemError.message)
       }
 
+      pendingMutationRef.current += 1
+
       await supabase.from('imei_assignments').insert({
         repair_request_item_id: insertedItem.id,
         technician_id: nextItem.technicianId
@@ -511,13 +535,6 @@ export default function RepairRequestPage() {
 
       setQueue(prev => prev.map(q => q.id === nextItem.id ? { ...q, status: 'Saved' } : q))
       
-      setScannedItems(prev => [{
-        id: insertedItem.id,
-        imei: nextItem.imei,
-        services: nextItem.services.map(s => s.name),
-        time: nextItem.time
-      }, ...prev])
-
     } catch (err: any) {
       console.error('Queue item processing error:', err)
       setQueue(prev => prev.map(q => q.id === nextItem.id ? { ...q, status: 'Error', errorMsg: err.message || 'Processing failed' } : q))
@@ -531,6 +548,12 @@ export default function RepairRequestPage() {
     setQueue(prev => prev.map(q => q.id === item.id ? { ...q, status: 'Queued', errorMsg: undefined } : q))
   }
 
+  useEffect(() => {
+    const newSaved = queue.filter(item => item.status === 'Saved' && !pendingRefreshedSavedIds.current.has(item.id))
+    for (const item of newSaved) pendingRefreshedSavedIds.current.add(item.id)
+    if (technicianId && newSaved.some(item => item.technicianId === technicianId)) void loadTechnicianScannedItems(technicianId)
+  }, [queue, technicianId, loadTechnicianScannedItems])
+
   if (loading) {
     return <div className="p-8 text-center text-sm text-gray-500">Loading Technician Repair Hub...</div>
   }
@@ -542,6 +565,14 @@ export default function RepairRequestPage() {
           <h2 className="text-xl font-bold text-gray-800">Technician Repair Scanning Hub</h2>
           <p className="text-sm text-gray-500 mt-1">Select a technician, pick services, and scan IMEIs continuously grouped by technician.</p>
         </div>
+        <button
+          type="button"
+          onClick={() => setShowCorrections(prev => !prev)}
+          aria-expanded={showCorrections}
+          className="ml-auto shrink-0 px-2 py-1 border rounded text-xs text-gray-600 hover:bg-gray-50"
+        >
+          {showCorrections ? 'Close corrections' : 'Tech Transfer / Service Change'}
+        </button>
         <button
           type="button"
           onClick={toggleClearPending}
@@ -559,6 +590,11 @@ export default function RepairRequestPage() {
           Database Error: {fetchError}
         </div>
       )}
+
+      {showCorrections && <RepairCorrections technicians={technicians} services={services} onSaved={() => {
+        pendingMutationRef.current += 1
+        setPendingRefreshVersion(prev => prev + 1)
+      }} />}
 
       {showClearPending && (
         <div id="clear-pending-controls" className="bg-white p-4 rounded-lg shadow-sm border space-y-3">
@@ -912,14 +948,18 @@ export default function RepairRequestPage() {
 
         <div className="mt-6">
           <div className="flex justify-between items-center mb-3">
-            <h3 className="font-semibold text-gray-800">Successfully Saved IMEIs for this Technician</h3>
+            <h3 className="font-semibold text-gray-800">Pending IMEIs for this Technician</h3>
             <span className="bg-slate-900 text-white text-xs px-3 py-1 rounded-full font-bold font-mono">
-              Total Saved: {scannedItems.length}
+              Total Pending: {pendingListLoading || pendingListError ? '—' : scannedItems.length}
             </span>
           </div>
           <div className="border rounded-lg overflow-hidden">
-            {scannedItems.length === 0 ? (
-              <p className="p-6 text-center text-sm text-gray-400">No IMEIs saved yet for this technician.</p>
+            {pendingListError ? (
+              <p role="alert" className="p-6 text-center text-sm text-red-700">Could not load pending phones: {pendingListError}</p>
+            ) : pendingListLoading ? (
+              <p className="p-6 text-center text-sm text-gray-500">Loading pending IMEIs...</p>
+            ) : scannedItems.length === 0 ? (
+              <p className="p-6 text-center text-sm text-gray-400">No pending IMEIs for this technician.</p>
             ) : (
               <table className="w-full text-left text-sm">
                 <thead className="bg-gray-50 border-b">
@@ -932,19 +972,19 @@ export default function RepairRequestPage() {
                 </thead>
                 <tbody className="divide-y font-mono">
                   {scannedItems.map((item, idx) => (
-                    <tr key={idx} className="hover:bg-gray-50">
+                    <tr key={item.id} className="hover:bg-gray-50">
                       <td className="p-3 text-gray-500">{scannedItems.length - idx}</td>
                       <td className="p-3 font-bold text-gray-900">{item.imei}</td>
                       <td className="p-3 font-sans">
                         <div className="flex flex-wrap gap-1">
-                          {item.services.map((s: string, i: number) => (
+                          {(item.service_ids || []).map((id, i) => (
                             <span key={i} className="bg-slate-100 text-slate-800 px-2 py-0.5 rounded text-xs font-semibold">
-                              {s}
+                              {services.find(service => service.id === id)?.name || 'Unknown Service'}
                             </span>
                           ))}
                         </div>
                       </td>
-                      <td className="p-3 text-gray-500 font-sans text-xs">{item.time}</td>
+                      <td className="p-3 text-gray-500 font-sans text-xs">{new Date(item.created_at).toLocaleTimeString()}</td>
                     </tr>
                   ))}
                 </tbody>

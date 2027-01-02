@@ -4,9 +4,9 @@ import { useState, useEffect, useMemo, useRef } from 'react'
 import { supabase } from '@/lib/supabase'
 import { GLASS_STATUSES, glassCountsWithManual, isManualGlassStatus, parseGlassManualQuantity, type ManualGlassStatus } from '@/lib/glassEfficiency'
 import { otherWorkByTechnician } from '@/lib/repairOtherWork'
+import { createEfficiencyPdf } from '@/lib/efficiencyPdf'
 import * as XLSX from 'xlsx'
-import jsPDF from 'jspdf'
-import autoTable, { type CellHookData } from 'jspdf-autotable'
+import styles from './efficiency.module.css'
 
 // Asia/Dubai is a fixed UTC+4 offset (no DST), same approach as the
 // Repair Request Lists page, so "a day" means the same thing on both pages.
@@ -275,7 +275,6 @@ export default function DailyWorkEfficiencyPage() {
     const outputByTech = new Map<string, number>()
     const rejectedByTech = new Map<string, number>()
     const loadByTech = new Map<string, number>()
-    const uncoveredByTech = new Map<string, number>()
     const coveredByTech = new Map<string, number>()
 
     receivedItems.forEach((item: any) => {
@@ -300,8 +299,6 @@ export default function DailyWorkEfficiencyPage() {
       if (names.length > 0 && loads.every(l => l !== null)) {
         loadByTech.set(tid, (loadByTech.get(tid) || 0) + (loads as number[]).reduce((a, b) => a + b, 0))
         coveredByTech.set(tid, (coveredByTech.get(tid) || 0) + 1)
-      } else {
-        uncoveredByTech.set(tid, (uncoveredByTech.get(tid) || 0) + 1)
       }
     })
 
@@ -330,7 +327,7 @@ export default function DailyWorkEfficiencyPage() {
       cols,
       rows: sortedRows,
       outputByTech, pendingByTech, rejectedByTech,
-      coveredByTech, uncoveredByTech,
+      coveredByTech,
       autoPct: (tid: string): number | null =>
         (coveredByTech.get(tid) || 0) > 0 ? Math.round((loadByTech.get(tid) || 0) * 100) : null,
       totalOutput: sum(outputByTech),
@@ -486,20 +483,7 @@ export default function DailyWorkEfficiencyPage() {
 
   function exportToPdf() {
     if (otherWorkLoading || otherWorkError) return
-    const doc = new jsPDF({ orientation: 'landscape', unit: 'mm', format: 'a4' })
     const names = pivot.cols.map(c => c.name)
-    const pageContentWidth = doc.internal.pageSize.getWidth() - 28
-    const labelWidth = 58
-    const totalWidth = 22
-    const technicianWidth = Math.max(20, (pageContentWidth - labelWidth - totalWidth) / Math.max(names.length, 1))
-    const columnStyles: Record<number, { cellWidth: number; halign: 'left' | 'center' }> = {
-      0: { cellWidth: labelWidth, halign: 'left' },
-      [names.length + 1]: { cellWidth: totalWidth, halign: 'center' },
-    }
-    names.forEach((_, index) => {
-      columnStyles[index + 1] = { cellWidth: technicianWidth, halign: 'center' }
-    })
-    const tableWidth = labelWidth + totalWidth + technicianWidth * names.length
     const rows: (string | number)[][] = pivot.rows.map(row => [
       row.label,
       ...pivot.cols.map(c => row.perTech.get(c.id) || ''),
@@ -513,8 +497,7 @@ export default function DailyWorkEfficiencyPage() {
       ['Other work', ...pivot.cols.map(c => otherWork[c.id] || ''), ''],
       ['Auto efficiency', ...pivot.cols.map(c => {
         const auto = pivot.autoPct(c.id)
-        const missing = pivot.uncoveredByTech.get(c.id) || 0
-        return auto === null ? (missing ? `${missing} pcs no target` : '') : `${auto}%${missing ? ` (${missing} no target)` : ''}`
+        return auto === null ? '' : `${auto}%`
       }), ''],
       ['Efficiency', ...pivot.cols.map(c => {
         const rec = efficiencyRecs[c.id]
@@ -524,36 +507,27 @@ export default function DailyWorkEfficiencyPage() {
       }), '']
     )
 
-    doc.setFontSize(16)
-    doc.text('Daily Work Efficiency', 14, 14)
-    doc.setFontSize(10)
-    doc.text(`Date: ${selectedDate} (Dubai time)`, 14, 21)
-    autoTable(doc, {
-      startY: 27,
-      head: [['Job work', ...names, 'Grand Total']],
-      body: rows,
-      styles: { fontSize: 8, cellPadding: 2, overflow: 'linebreak', valign: 'middle' },
-      headStyles: { fillColor: [15, 23, 42], halign: 'center', valign: 'middle' },
-      columnStyles,
-      tableWidth,
-      horizontalPageBreak: tableWidth > pageContentWidth,
-      horizontalPageBreakRepeat: tableWidth > pageContentWidth ? [0] : undefined,
-      horizontalPageBreakBehaviour: 'afterAllRows',
-      didParseCell: (cell: CellHookData) => {
-        if (cell.section !== 'body') return
-        const summaryStart = pivot.rows.length
-        if (cell.row.index >= summaryStart) {
-          cell.cell.styles.fillColor = [241, 245, 249]
-          cell.cell.styles.fontStyle = cell.row.index === summaryStart || cell.row.index === summaryStart + 1
-            ? 'bold'
-            : 'normal'
-        }
-        cell.cell.styles.halign = cell.column.index === 0 ? 'left' : 'center'
-      },
-      margin: { left: 14, right: 14, bottom: 12 },
-    })
+    createEfficiencyPdf({
+      title: 'Daily Work Efficiency - Repair',
+      date: selectedDate,
+      headers: ['Job work', ...names, 'Grand Total'],
+      rows,
+      summaryStart: pivot.rows.length,
+    }).save(`Daily_Work_Efficiency_${selectedDate}.pdf`)
+  }
 
-    doc.save(`Daily_Work_Efficiency_${selectedDate}.pdf`)
+  function exportGlassToPdf() {
+    const rows = glassRows.map(row => [
+      row.technician.name,
+      ...GLASS_STATUSES.map(status => row.counts[status] || 0),
+      row.total,
+    ])
+    createEfficiencyPdf({
+      title: 'Daily Work Efficiency - Glass',
+      date: selectedDate,
+      headers: ['Technician', ...GLASS_STATUSES, 'Total'],
+      rows,
+    }).save(`Glass_Work_Efficiency_${selectedDate}.pdf`)
   }
 
   if (initialLoading) {
@@ -563,16 +537,17 @@ export default function DailyWorkEfficiencyPage() {
   const colCount = pivot.cols.length
 
   return (
-    <div className="max-w-7xl mx-auto space-y-6 p-6">
-      <div className="bg-white p-6 rounded-lg shadow-sm border flex flex-wrap justify-between items-center gap-4">
+    <div className="efficiency-report w-full mx-auto space-y-6 p-6 print:space-y-2 print:p-0">
+      <div className="bg-white p-6 rounded-lg shadow-sm border flex flex-wrap justify-between items-center gap-4 print:p-0 print:border-0 print:shadow-none">
         <div>
           <h2 className="text-xl font-bold text-gray-900">Daily Work Efficiency</h2>
-          <p className="text-xs text-gray-500 mt-1">
+          <p className="hidden print:block text-xs">{teamTab === 'repair' ? 'Repair' : 'Glass'} Team — {selectedDate} (Dubai time)</p>
+          <p className="text-xs text-gray-500 mt-1 print:hidden">
             Output per job and technician for the day (items received that day), pending at the end of the day, and efficiency.
             {loading && <span className="ml-2 text-slate-500 font-semibold animate-pulse">· Updating…</span>}
           </p>
         </div>
-        <div className="flex flex-wrap items-center gap-3">
+        <div className="flex flex-wrap items-center gap-3 print:hidden">
           <button
             onClick={teamTab === 'glass' ? exportGlassToExcel : exportToExcel}
             disabled={teamTab === 'repair' ? colCount === 0 || otherWorkLoading || !!otherWorkError : !glassManualReady || loading || glassSaving || Object.keys(glassDraft).length > 0}
@@ -580,15 +555,24 @@ export default function DailyWorkEfficiencyPage() {
           >
             Export Excel
           </button>
-          {teamTab === 'repair' && (
-            <button
-              onClick={exportToPdf}
-              disabled={colCount === 0 || loading || otherWorkLoading || !!otherWorkError}
-              className="px-3 py-2 text-xs font-bold bg-rose-600 hover:bg-rose-700 text-white rounded-lg shadow cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
-            >
-              Export PDF
-            </button>
-          )}
+          <button
+            onClick={teamTab === 'glass' ? exportGlassToPdf : exportToPdf}
+            disabled={teamTab === 'repair'
+              ? colCount === 0 || loading || otherWorkLoading || !!otherWorkError || Object.keys(effDraft).length > 0
+              : !glassManualReady || loading || glassSaving || Object.keys(glassDraft).length > 0}
+            className="px-3 py-2 text-xs font-bold bg-rose-600 hover:bg-rose-700 text-white rounded-lg shadow cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+          >
+            Export PDF
+          </button>
+          <button
+            onClick={() => window.print()}
+            disabled={teamTab === 'repair'
+              ? colCount === 0 || loading || otherWorkLoading || !!otherWorkError || Object.keys(effDraft).length > 0
+              : !glassManualReady || loading || glassSaving || Object.keys(glassDraft).length > 0}
+            className="px-3 py-2 text-xs font-bold bg-slate-700 hover:bg-slate-800 text-white rounded-lg shadow cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+          >
+            Print
+          </button>
           <div className="flex items-center gap-2 border-l pl-3">
             <label className="text-xs font-bold text-gray-700">Date:</label>
             <button
@@ -622,25 +606,30 @@ export default function DailyWorkEfficiencyPage() {
       {manualSetupMsg && <div className="p-4 bg-amber-50 text-amber-800 rounded-lg border border-amber-200 text-xs">{manualSetupMsg}</div>}
       {teamTab === 'repair' && otherWorkError && <div role="alert" className="p-4 bg-red-50 text-red-700 rounded-lg border text-sm">Could not load Other work: {otherWorkError}</div>}
 
-      <div className="flex gap-2">
+      <div className="flex gap-2 print:hidden">
         <button onClick={() => setTeamTab('repair')} className={`px-4 py-2 rounded-lg text-sm font-bold ${teamTab === 'repair' ? 'bg-slate-900 text-white' : 'border bg-white'}`}>Repair Team</button>
         <button onClick={() => setTeamTab('glass')} className={`px-4 py-2 rounded-lg text-sm font-bold ${teamTab === 'glass' ? 'bg-slate-900 text-white' : 'border bg-white'}`}>Glass Team</button>
       </div>
 
       {teamTab === 'repair' && (
-      <div className="bg-white rounded-lg shadow-sm border overflow-hidden">
+      <div className="bg-white rounded-lg shadow-sm border overflow-hidden print:overflow-visible">
         {colCount === 0 ? (
           <p className="p-6 text-center text-sm text-gray-500">No repair activity recorded for {selectedDate}.</p>
         ) : (
-          <div className="overflow-x-auto">
-            <table className="w-full text-left text-xs">
+          <div className="overflow-x-auto print:overflow-visible">
+            <table className={`${styles.summaryTable} text-left text-xs`}>
+              <colgroup>
+                <col style={{ width: '22%' }} />
+                {pivot.cols.map(c => <col key={c.id} style={{ width: `${70 / colCount}%` }} />)}
+                <col style={{ width: '8%' }} />
+              </colgroup>
               <thead className="bg-slate-900 text-white font-bold">
                 <tr>
-                  <th className="p-3 sticky left-0 bg-slate-900 z-10 min-w-[260px]">Job work</th>
+                  <th className="p-3 bg-slate-900">Job work</th>
                   {pivot.cols.map(c => (
-                    <th key={c.id} className="p-3 text-center whitespace-nowrap">{c.name}</th>
+                    <th key={c.id} className="p-3 text-center"><span className={styles.technicianName}>{c.name}</span></th>
                   ))}
-                  <th className="p-3 text-center whitespace-nowrap">Grand Total</th>
+                  <th className="p-3 text-center">Grand Total</th>
                 </tr>
               </thead>
               <tbody className="divide-y">
@@ -650,7 +639,7 @@ export default function DailyWorkEfficiencyPage() {
                   </tr>
                 ) : pivot.rows.map(r => (
                   <tr key={r.label} className="hover:bg-slate-50">
-                    <td className="p-3 sticky left-0 bg-white font-medium text-slate-900 min-w-[260px]">{r.label}</td>
+                    <td className="p-3 bg-white font-medium text-slate-900">{r.label}</td>
                     {pivot.cols.map(c => (
                       <td key={c.id} className="p-3 text-center font-mono text-slate-700">{r.perTech.get(c.id) || ''}</td>
                     ))}
@@ -683,30 +672,24 @@ export default function DailyWorkEfficiencyPage() {
                 <tr className="bg-white">
                   <td className="p-3 sticky left-0 bg-white text-slate-600 font-semibold">
                     Other work
-                    <span className="block text-[10px] font-normal text-gray-400">typed in Repair Request Lists</span>
+                    <span className="block text-[10px] font-normal text-gray-400 print:hidden">typed in Repair Request Lists</span>
                     {otherWorkLoading && <span className="block text-[10px] font-normal text-gray-400">Refreshing…</span>}
                   </td>
                   {pivot.cols.map(c => (
-                    <td key={c.id} className="p-3 text-center text-slate-700 whitespace-normal min-w-[120px]">{otherWork[c.id] || ''}</td>
+                    <td key={c.id} className="p-3 text-center text-slate-700">{otherWork[c.id] || ''}</td>
                   ))}
                   <td className="p-3"></td>
                 </tr>
                 <tr className="bg-slate-50">
                   <td className="p-3 sticky left-0 bg-slate-50 text-slate-600 font-semibold">
                     Auto efficiency
-                    <span className="block text-[10px] font-normal text-gray-400">from Daily Target</span>
+                    <span className="block text-[10px] font-normal text-gray-400 print:hidden">from Daily Target</span>
                   </td>
                   {pivot.cols.map(c => {
                     const auto = pivot.autoPct(c.id)
-                    const missing = pivot.uncoveredByTech.get(c.id) || 0
                     return (
                       <td key={c.id} className="p-3 text-center font-mono text-slate-500">
-                        {auto === null ? '—' : `${auto}%`}
-                        {missing > 0 && (
-                          <span className="block text-[10px] text-gray-400 font-sans" title="Pieces with no Daily Target, not included in the auto %">
-                            {missing} pcs no target
-                          </span>
-                        )}
+                        {auto === null ? '' : `${auto}%`}
                       </td>
                     )
                   })}
@@ -715,7 +698,7 @@ export default function DailyWorkEfficiencyPage() {
                 <tr className="bg-yellow-50 border-t border-slate-200">
                   <td className="p-3 sticky left-0 bg-yellow-50 text-slate-900 font-bold">
                     Efficiency
-                    <span className="block text-[10px] font-normal text-gray-500">type 50, 50% or Absent</span>
+                    <span className="block text-[10px] font-normal text-gray-500 print:hidden">type 50, 50% or Absent</span>
                   </td>
                   {pivot.cols.map(c => {
                     const auto = pivot.autoPct(c.id)
@@ -731,9 +714,10 @@ export default function DailyWorkEfficiencyPage() {
                             onKeyDown={(e) => { if (e.key === 'Enter') e.currentTarget.blur() }}
                             disabled={!!manualSetupMsg || loading}
                             placeholder={auto === null ? '' : `${auto}% auto`}
-                            className="w-20 px-2 py-1.5 text-xs text-center border rounded-md font-bold text-slate-900 placeholder:text-gray-300 placeholder:font-normal focus:outline-none focus:ring-2 focus:ring-slate-900 disabled:bg-gray-50"
+                            className="w-full min-w-0 px-1 py-1.5 text-xs text-center border rounded-md font-bold text-slate-900 placeholder:text-gray-300 placeholder:font-normal focus:outline-none focus:ring-2 focus:ring-slate-900 disabled:bg-gray-50 print:hidden"
                           />
                         )}
+                        <span className="hidden print:inline">{savedText || (auto === null ? '' : `${auto}% (auto)`)}</span>
                       </td>
                     )
                   })}
@@ -748,10 +732,15 @@ export default function DailyWorkEfficiencyPage() {
 
       {teamTab === 'glass' && (
         <div className="space-y-4">
-        <p className="text-xs text-gray-600">Enter additional quantities below; they are added to scanned phones and saved when you leave the field. The IMEI list contains scanned phones only.</p>
+        <p className="text-xs text-gray-600 print:hidden">Manual quantities are added to the total and saved when you leave the field. The IMEI list excludes manual quantities.</p>
         {glassManualError && <div role="alert" className="p-3 bg-red-50 text-red-700 rounded-lg border text-sm">{glassManualError}</div>}
-        <div className="bg-white rounded-lg shadow-sm border overflow-x-auto">
-          <table className="w-full text-left text-xs whitespace-nowrap">
+        <div className="bg-white rounded-lg shadow-sm border overflow-x-auto print:overflow-visible">
+          <table className={`${styles.summaryTable} text-left text-xs`}>
+            <colgroup>
+              <col style={{ width: '22%' }} />
+              {GLASS_STATUSES.map(status => <col key={status} style={{ width: `${70 / GLASS_STATUSES.length}%` }} />)}
+              <col style={{ width: '8%' }} />
+            </colgroup>
             <thead className="bg-slate-900 text-white">
               <tr>
                 <th className="p-3">Technician</th>
@@ -767,12 +756,12 @@ export default function DailyWorkEfficiencyPage() {
                     <td key={status} className="p-3 text-center">
                       <div className="font-mono font-semibold">{glassManualReady ? row.counts[status] : row.scanned[status]}</div>
                       {isManualGlassStatus(status) && (
-                        <div className="mt-1 space-y-1">
-                          <div className="text-gray-500">Scanned: {row.scanned[status]} · Extra:</div>
+                        <div className="mt-1 space-y-1 print:hidden">
+                          <div className="text-gray-500">Manual quantity</div>
                           <input
                             type="text"
                             inputMode="numeric"
-                            aria-label={`Additional ${status} quantity for ${row.technician.name}`}
+                            aria-label={`Manual ${status} quantity for ${row.technician.name}`}
                             value={glassDraft[`${row.technician.id}|${status}`] ?? String(row.manual[status] || 0)}
                             onChange={event => {
                               const value = event.target.value
@@ -786,7 +775,7 @@ export default function DailyWorkEfficiencyPage() {
                               if (event.key === 'Enter') event.currentTarget.blur()
                             }}
                             disabled={!glassManualReady || loading || glassSaving}
-                            className="w-20 border rounded px-2 py-1 text-center font-mono disabled:bg-gray-100"
+                            className="w-full max-w-20 min-w-0 border rounded px-2 py-1 text-center font-mono disabled:bg-gray-100"
                           />
                         </div>
                       )}
@@ -799,7 +788,7 @@ export default function DailyWorkEfficiencyPage() {
           </table>
         </div>
 
-        <div className="bg-white rounded-lg shadow-sm border overflow-hidden">
+        <div className="bg-white rounded-lg shadow-sm border overflow-hidden print:hidden">
           <div className="p-4 border-b flex flex-wrap items-center gap-3">
             <h3 className="font-bold text-sm text-gray-900">Glass IMEI List</h3>
             <select value={glassListTechnician} onChange={e => setGlassListTechnician(e.target.value)} className="border rounded-lg px-2 py-1.5 text-xs">
@@ -844,7 +833,7 @@ export default function DailyWorkEfficiencyPage() {
         </div>
       )}
 
-      <div className="text-[11px] text-gray-500 space-y-1 px-1">
+      <div className="text-[11px] text-gray-500 space-y-1 px-1 print:hidden">
         <p>Output = items received on this day (Dubai time), all statuses except Rejected. Pending = assigned and still not received at the end of the day.</p>
         <p>
           Auto efficiency = share of a full day's capacity used, from the Daily Target of each job and model
