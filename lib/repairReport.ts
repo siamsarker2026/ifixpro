@@ -18,6 +18,10 @@ export function reportOpening(locked: boolean, saved: number | null, actual: num
   return locked ? (saved ?? 0) : actual
 }
 
+export function reportGiven(locked: boolean, saved: number | null, actual: number): number {
+  return locked ? (saved ?? 0) : actual
+}
+
 export function isStockVerificationCurrent(
   stock: { physical_verified: boolean | null; locked_at: string | null; opening_pending: number; newly_given: number; closing_pending: number },
   opening: number,

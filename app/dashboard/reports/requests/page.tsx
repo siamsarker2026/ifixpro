@@ -6,7 +6,7 @@ import * as XLSX from 'xlsx'
 import jsPDF from 'jspdf'
 import autoTable from 'jspdf-autotable'
 import { repairStatusAsOf } from '@/lib/repairWorkflow'
-import { fetchReportPages, isStockVerificationCurrent, openingCountsByTechnician, reportOpening } from '@/lib/repairReport'
+import { fetchReportPages, isStockVerificationCurrent, openingCountsByTechnician, reportGiven, reportOpening } from '@/lib/repairReport'
 
 // Asia/Dubai is a fixed UTC+4 offset (no DST), so the day boundary in Dubai
 // local time can be computed as a constant offset from UTC without a TZ lib.
@@ -262,7 +262,7 @@ export default function DailyTechnicianStockPage() {
     const openingPending = reportOpening(!!stock.locked_at, stock.opening_pending, openingCounts.get(tech.id) || 0)
     const completedCount = repaired + reworked + opened + checked + closed + rejected
 
-    const newlyGiven = stock.newly_given > 0 ? stock.newly_given : (assignedItemCounts.get(tech.id) || 0)
+    const newlyGiven = reportGiven(!!stock.locked_at, stock.newly_given, assignedItemCounts.get(tech.id) || 0)
     const totalGiven = newlyGiven
     const pending = Math.max(0, openingPending + totalGiven - completedCount)
 
